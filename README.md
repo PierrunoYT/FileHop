@@ -1,0 +1,43 @@
+# FileHop
+
+A small desktop app for copying files and folders, built with Rust and [egui](https://github.com/emilk/egui).
+
+## Features
+
+- Add sources with file/folder pickers or by dragging them onto the window
+- Copy into an existing folder, or to a new file/folder path
+- Recursive folder copies; symlinks inside folders are recreated as symlinks
+- Existing files: skip, overwrite, or overwrite only if the source is newer
+- Dry run to preview what would be copied
+- Live progress, cancel at any time, and a colour-coded log of copies, skips and errors
+- Uses the OS's native fast copy; preserves permissions and modification times
+
+### Safety checks
+
+- Refuses to copy a folder into itself
+- Refuses to copy a file onto itself, even when overwriting
+- A symlink at the destination is replaced, never written through
+
+## Building
+
+Requires a recent stable Rust toolchain (edition 2024).
+
+```sh
+cargo run --release
+```
+
+The release binary is written to `target/release/filehop` (`filehop.exe` on Windows) and starts without a console window on Windows.
+
+Run the tests with:
+
+```sh
+cargo test
+```
+
+## Notes
+
+- On Windows, recreating symlinks requires Developer Mode or administrator rights; otherwise each symlink is logged as an error and the rest of the copy continues.
+
+## License
+
+Licensed under the GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
