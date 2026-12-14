@@ -1,0 +1,43 @@
+# AGENTS.md
+
+Rust (edition 2024) desktop app for copying files and folders, built on eframe/egui 0.38. Primary platform is Windows; Linux and macOS build too.
+
+## Layout
+
+Single binary crate `filehop`:
+
+- `src/main.rs` — GUI: `FileHop` state, `App::ui`, source list (pickers, drag-and-drop), destination, options ("Include folder contents", "Dry run", existing-file handling, "Parallel copies"). `start` runs `copy::run` on a worker thread; `poll_job` drains its `Msg`s each frame. `Job` samples `Progress` for the progress bar, speed (last 5 s) and time left.
+- `src/copy.rs` — copy engine. `run(opts, cancel, progress, on_event)`: the folder walk (directory creation, symlinks) stays on the calling thread; regular files go to a worker pool (`Options::threads`, 0 = auto) or are copied inline with 1 thread. A scan thread totals bytes/files into `Progress` alongside the copy. Workers send `Report`s back; only the walker touches `Stats` and calls `on_event`. Sources sharing a destination name wait for in-flight copies (`wait_idle`). Folder permissions are applied last (`finish_dirs`).
+- `os_copy` in `src/copy.rs`: Windows uses `CopyFileExW` with a progress routine (byte progress inside large files, cancel aborts and removes the partial copy, `\\?\` prefix past MAX_PATH via `wide_path`); elsewhere `fs::copy`.
+- `src/disk.rs` — `is_rotational`: seek-penalty query on Windows, `/sys/dev/block/.../queue/rotational` on Linux, `None` elsewhere. Auto mode copies one file at a time when any source or the destination is on a spinning disk, `AUTO_THREADS` otherwise.
+
+## Conventions
+
+- egui 0.38 API: `App::ui(&mut self, ui, frame)`, `egui::Panel::{top,bottom}`.
+- Never block the UI thread on copying; events arrive over an mpsc channel with `request_repaint`, and the UI repaints every `PROGRESS_REFRESH` while a job runs.
+- Let the OS copy files (`os_copy`); never write a read/write loop.
+- Per-path failures are `Event::Error` and counted in `Stats::errors`; only invalid requests make `run` return `Err`.
+- Every processed file (copied, skipped or failed) adds its full size to `Progress::done_bytes` exactly once (`copy_file`).
+- `unsafe` Win32 calls use `windows-sys` and carry a `SAFETY:` comment.
+
+## Checks
+
+```sh
+cargo clippy --all-targets                                  # must be warning-free
+cargo clippy --all-targets --target x86_64-unknown-linux-gnu # Linux-only code paths
+cargo test                                                   # real copies in temp dirs
+```
+
+UI changes: run the app and look at the result.
+
+## Git workflow
+
+- Work directly on `main`.
+- One commit per fix or feature — never bundle unrelated changes.
+- Write clear commit messages describing the fix or feature.
+- Run the checks before each commit.
+
+## Documentation
+
+- Update docs with every fix or feature: `README.md` and `CHANGELOG.md` as relevant.
+- Docs changes go in the same commit as the code they describe.
