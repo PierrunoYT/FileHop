@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -54,12 +54,37 @@ pub struct Stats {
     pub bytes: u64,
 }
 
+/// Live totals for progress display, updated from every copy thread while
+/// `run` works; read them at any time.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Size and count of the regular files the copy covers, counted by a scan
+    /// that runs alongside the copy. Final once `scanned` is set.
+    pub total_bytes: AtomicU64,
+    pub total_files: AtomicU64,
+    pub scanned: AtomicBool,
+    /// Bytes and files processed so far (copied, skipped or failed). Bytes
+    /// include those already written of files still being copied (Windows).
+    pub done_bytes: AtomicU64,
+    pub done_files: AtomicU64,
+}
+
+/// What every file copy needs; shared by the walker and the workers.
+#[derive(Clone, Copy)]
+struct Ctx<'a> {
+    opts: &'a Options,
+    cancel: &'a AtomicBool,
+    progress: &'a Progress,
+}
+
 /// Copies every source to the destination. Per-path failures are reported as
 /// `Event::Error` and counted in `Stats::errors`; only invalid requests return
-/// `Err`. Setting `cancel` stops the copy between entries.
+/// `Err`. Setting `cancel` stops the copy between entries and, on Windows,
+/// aborts files being copied (their partial copies are removed).
 pub fn run(
     opts: &Options,
     cancel: &AtomicBool,
+    progress: &Progress,
     on_event: &mut dyn FnMut(&Stats, Event),
 ) -> Result<Stats, String> {
     if opts.sources.is_empty() {
@@ -80,10 +105,16 @@ pub fn run(
         0 => auto_threads(opts),
         n => (n, "set manually"),
     };
+    let ctx = Ctx {
+        opts,
+        cancel,
+        progress,
+    };
     let mut copier = Copier {
         opts,
         stats: Stats::default(),
         cancel,
+        progress,
         on_event,
         pool: None,
         in_flight: 0,
@@ -95,15 +126,16 @@ pub fn run(
         reason,
     });
 
-    if threads == 1 {
-        copier.copy_sources(dest_is_dir);
-    } else {
-        // The walk (directory creation, symlinks) stays on this thread so parents
-        // exist before their files; workers only copy files.
-        let (jobs, job_rx) = mpsc::sync_channel::<FileJob>(threads * 2);
-        let job_rx = Mutex::new(job_rx);
-        let (report_tx, reports) = mpsc::channel();
-        thread::scope(|scope| {
+    // The walk (directory creation, symlinks) stays on this thread so parents
+    // exist before their files; workers only copy files.
+    let (jobs, job_rx) = mpsc::sync_channel::<FileJob>(threads * 2);
+    let job_rx = Mutex::new(job_rx);
+    let (report_tx, reports) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| scan(opts, cancel, progress));
+        if threads == 1 {
+            copier.copy_sources(dest_is_dir);
+        } else {
             for _ in 0..threads {
                 let job_rx = &job_rx;
                 let report_tx = report_tx.clone();
@@ -113,7 +145,7 @@ pub fn run(
                         let job = job_rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
                         let Ok(job) = job else { break };
                         if !cancel.load(Ordering::Relaxed) {
-                            copy_file(opts, &job.src, &job.dst, &job.meta, &mut |r| {
+                            copy_file(ctx, &job.src, &job.dst, &job.meta, &mut |r| {
                                 let _ = report_tx.send(r);
                             });
                         }
@@ -131,10 +163,46 @@ pub fn run(
             for report in reports {
                 copier.apply(report);
             }
-        });
-    }
+        }
+    });
     copier.finish_dirs();
     Ok(copier.stats)
+}
+
+/// Totals the regular files the copy covers, the way `Copier` walks them.
+fn scan(opts: &Options, cancel: &AtomicBool, progress: &Progress) {
+    fn add(progress: &Progress, meta: &Metadata) {
+        progress.total_bytes.fetch_add(meta.len(), Ordering::Relaxed);
+        progress.total_files.fetch_add(1, Ordering::Relaxed);
+    }
+    fn walk(dir: &Path, cancel: &AtomicBool, progress: &Progress) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                walk(&entry.path(), cancel, progress);
+            } else if !ft.is_symlink() {
+                add(progress, &meta);
+            }
+        }
+    }
+
+    for src in &opts.sources {
+        match fs::metadata(src) {
+            Ok(meta) if meta.is_dir() => {
+                if opts.recursive {
+                    walk(src, cancel, progress);
+                }
+            }
+            Ok(meta) => add(progress, &meta),
+            Err(_) => {}
+        }
+    }
+    progress.scanned.store(true, Ordering::Release);
 }
 
 fn auto_threads(opts: &Options) -> (usize, &'static str) {
@@ -183,6 +251,7 @@ struct Copier<'a> {
     opts: &'a Options,
     stats: Stats,
     cancel: &'a AtomicBool,
+    progress: &'a Progress,
     on_event: &'a mut dyn FnMut(&Stats, Event),
     /// Present while copying in parallel; files go to its workers.
     pool: Option<Pool>,
@@ -238,8 +307,12 @@ impl Copier<'_> {
     /// Copies one file here, or hands it to a worker when copying in parallel.
     fn file(&mut self, src: PathBuf, dst: PathBuf, meta: Metadata) {
         let Some(pool) = &self.pool else {
-            let opts = self.opts;
-            return copy_file(opts, &src, &dst, &meta, &mut |r| self.apply(r));
+            let ctx = Ctx {
+                opts: self.opts,
+                cancel: self.cancel,
+                progress: self.progress,
+            };
+            return copy_file(ctx, &src, &dst, &meta, &mut |r| self.apply(r));
         };
         // Cannot fail: workers keep receiving until `jobs` is dropped.
         let _ = pool.jobs.send(FileJob { src, dst, meta });
@@ -416,14 +489,34 @@ impl Copier<'_> {
     }
 }
 
-/// Copies one regular file; safe to run on any thread.
+/// Copies one regular file; safe to run on any thread. Whatever the outcome,
+/// the file then counts as processed with its full size in `ctx.progress`.
 fn copy_file(
-    opts: &Options,
+    ctx: Ctx,
     src: &Path,
     dst: &Path,
     meta: &Metadata,
     report: &mut dyn FnMut(Report),
 ) {
+    let mut counted = 0;
+    copy_file_counting(ctx, src, dst, meta, &mut counted, report);
+    let progress = ctx.progress;
+    progress
+        .done_bytes
+        .fetch_add(meta.len().saturating_sub(counted), Ordering::Relaxed);
+    progress.done_files.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `counted`: bytes already added to `done_bytes` while copying.
+fn copy_file_counting(
+    ctx: Ctx,
+    src: &Path,
+    dst: &Path,
+    meta: &Metadata,
+    counted: &mut u64,
+    report: &mut dyn FnMut(Report),
+) {
+    let opts = ctx.opts;
     match fs::symlink_metadata(dst) {
         Ok(dst_meta) => {
             if dst_meta.is_dir() {
@@ -462,10 +555,18 @@ fn copy_file(
     let bytes = if opts.dry_run {
         meta.len()
     } else {
-        // fs::copy uses the OS fast path (CopyFileExW, copy_file_range, clonefile)
-        // and carries over permissions.
-        match fs::copy(src, dst) {
+        let on_bytes = &mut |n| {
+            ctx.progress.done_bytes.fetch_add(n, Ordering::Relaxed);
+            *counted += n;
+        };
+        match os_copy(src, dst, ctx.cancel, on_bytes) {
             Ok(n) => n,
+            Err(_) if ctx.cancel.load(Ordering::Relaxed) => {
+                return report(Report::Skipped {
+                    path: src.to_path_buf(),
+                    reason: "cancelled",
+                });
+            }
             Err(e) => return report(Report::failed(src, e)),
         }
     };
@@ -485,6 +586,119 @@ fn copy_file(
             format!("cannot preserve modification time: {e}"),
         ));
     }
+}
+
+/// The OS's own file copy, which carries over permissions. Reports copied
+/// bytes through `on_bytes` as they are written and returns the total.
+///
+/// CopyFileExW (kernel-side copy, ODX offload on SMB, keeps timestamps and
+/// attributes) with a progress routine, which also lets `cancel` abort a large
+/// file midway; CopyFileExW then deletes the partial copy.
+#[cfg(windows)]
+fn os_copy(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> io::Result<u64> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+    };
+
+    struct State<'a> {
+        transferred: u64,
+        cancel: &'a AtomicBool,
+        on_bytes: &'a mut dyn FnMut(u64),
+    }
+
+    unsafe extern "system" fn routine(
+        _total_size: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: HANDLE,
+        _dst: HANDLE,
+        data: *const c_void,
+    ) -> u32 {
+        // SAFETY: `data` is the `State` that outlives the CopyFileExW call
+        // making this callback, on the same thread.
+        let state = unsafe { &mut *(data as *mut State) };
+        let transferred = transferred as u64;
+        if transferred > state.transferred {
+            (state.on_bytes)(transferred - state.transferred);
+            state.transferred = transferred;
+        }
+        if state.cancel.load(Ordering::Relaxed) {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
+    }
+
+    let (src_w, dst_w) = (wide_path(src)?, wide_path(dst)?);
+    let mut state = State {
+        transferred: 0,
+        cancel,
+        on_bytes,
+    };
+    // SAFETY: both paths are NUL-terminated; `state` lives across the call.
+    let ok = unsafe {
+        CopyFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            Some(routine),
+            (&raw mut state).cast(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(state.transferred)
+}
+
+#[cfg(not(windows))]
+fn os_copy(
+    src: &Path,
+    dst: &Path,
+    _cancel: &AtomicBool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> io::Result<u64> {
+    // copy_file_range / clonefile; no progress until the file is done.
+    let n = fs::copy(src, dst)?;
+    on_bytes(n);
+    Ok(n)
+}
+
+/// NUL-terminated absolute path, with the `\\?\` prefix past MAX_PATH as std::fs
+/// adds it, so long paths keep working.
+#[cfg(windows)]
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let abs = std::path::absolute(path)?;
+    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let mut wide = Vec::with_capacity(raw.len() + 9);
+    if raw.len() >= 248 && !raw.starts_with(&verbatim) {
+        let unc: Vec<u16> = r"\\".encode_utf16().collect();
+        if let Some(rest) = raw.strip_prefix(unc.as_slice()) {
+            wide.extend(r"\\?\UNC\".encode_utf16());
+            wide.extend_from_slice(rest);
+        } else {
+            wide.extend_from_slice(&verbatim);
+            wide.extend_from_slice(&raw);
+        }
+    } else {
+        wide.extend_from_slice(&raw);
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 /// `path` as the file system compares it: case-insensitively on Windows.
@@ -600,7 +814,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     fn run(opts: &Options) -> Result<Stats, String> {
-        super::run(opts, &AtomicBool::new(false), &mut |_, _| {})
+        super::run(opts, &AtomicBool::new(false), &Progress::default(), &mut |_, _| {})
     }
 
     #[test]
@@ -610,6 +824,7 @@ mod tests {
         let stats = super::run(
             &opts(&[&src], &t.path("b.txt")),
             &AtomicBool::new(true),
+            &Progress::default(),
             &mut |_, _| {},
         )
         .unwrap();
@@ -874,6 +1089,85 @@ mod tests {
         for i in 0..100 {
             assert_eq!(fs::read_to_string(t.path(&format!("out/sub/f{i}.txt"))).unwrap(), "a");
         }
+    }
+
+    #[test]
+    fn progress_reaches_totals() {
+        let t = TempDir::new();
+        t.write("src/a.txt", "abc");
+        t.write("src/sub/b.txt", "de");
+        t.write("dst/src/a.txt", "old");
+        let big = vec![7u8; 3 << 20];
+        fs::write(t.path("src/big.bin"), &big).unwrap();
+        for threads in [1, 4] {
+            let progress = Progress::default();
+            let mut o = opts(&[&t.path("src")], &t.path("dst"));
+            o.recursive = true;
+            o.threads = threads;
+            super::run(&o, &AtomicBool::new(false), &progress, &mut |_, _| {}).unwrap();
+
+            let total = 3 + 2 + big.len() as u64;
+            assert!(progress.scanned.load(Ordering::Acquire));
+            assert_eq!(progress.total_bytes.load(Ordering::Relaxed), total);
+            assert_eq!(progress.total_files.load(Ordering::Relaxed), 3);
+            // The skipped a.txt counts as processed too.
+            assert_eq!(progress.done_bytes.load(Ordering::Relaxed), total);
+            assert_eq!(progress.done_files.load(Ordering::Relaxed), 3);
+            assert_eq!(fs::read(t.path("dst/src/big.bin")).unwrap(), big);
+            fs::remove_file(t.path("dst/src/big.bin")).unwrap();
+            fs::remove_file(t.path("dst/src/sub/b.txt")).unwrap();
+        }
+    }
+
+    #[test]
+    fn os_copy_reports_every_byte() {
+        let t = TempDir::new();
+        let data = vec![1u8; (5 << 20) + 123];
+        fs::write(t.path("big.bin"), &data).unwrap();
+        let mut reported = 0;
+        let n = os_copy(
+            &t.path("big.bin"),
+            &t.path("copy.bin"),
+            &AtomicBool::new(false),
+            &mut |b| reported += b,
+        )
+        .unwrap();
+        assert_eq!((n, reported), (data.len() as u64, data.len() as u64));
+        assert_eq!(fs::read(t.path("copy.bin")).unwrap(), data);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_aborts_file_copy_and_removes_partial() {
+        let t = TempDir::new();
+        fs::write(t.path("big.bin"), vec![1u8; 1 << 20]).unwrap();
+        let err = os_copy(
+            &t.path("big.bin"),
+            &t.path("copy.bin"),
+            &AtomicBool::new(true),
+            &mut |_| {},
+        );
+        assert!(err.is_err());
+        assert!(!t.path("copy.bin").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copies_paths_longer_than_max_path() {
+        let t = TempDir::new();
+        let src = t.write("a.txt", "long");
+        let mut dst = t.path("");
+        for _ in 0..6 {
+            dst.push("d".repeat(50));
+        }
+        fs::create_dir_all(&dst).unwrap();
+        let dst = dst.join("a.txt");
+        assert!(dst.as_os_str().len() > 300);
+
+        let stats = run(&opts(&[&src], &dst)).unwrap();
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "long");
     }
 
     #[test]

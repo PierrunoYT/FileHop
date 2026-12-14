@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Parallel file copies: "Parallel copies" setting (Auto, 1, 4, 8, 16, 32). Auto copies 16 files at a time, or one at a time when a source or the destination is on a spinning hard disk (detected on Windows and Linux)
+- Progress bar with percentage, bytes and files done, transfer speed (over the last 5 seconds) and estimated time left; the total is counted alongside the copy. On Windows it updates while a large file is being copied
+- Average speed in the finished summary
+- On Windows, cancelling stops large files midway and removes the partial copy
 
 ## [0.1.0]
 

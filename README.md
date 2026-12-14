@@ -9,7 +9,8 @@ A small desktop app for copying files and folders, built with Rust and [egui](ht
 - Recursive folder copies; symlinks inside folders are recreated as symlinks
 - Existing files: skip, overwrite, or overwrite only if the source is newer
 - Dry run to preview what would be copied
-- Live progress, cancel at any time, and a colour-coded log of copies, skips and errors
+- Live progress bar with bytes copied, files done, transfer speed and time left; on Windows it also moves while a large file is being copied
+- Cancel at any time (on Windows this also stops a large file midway and removes its partial copy), and a colour-coded log of copies, skips and errors
 - Uses the OS's native fast copy; preserves permissions and modification times
 - Copies many files in parallel (16 at a time by default), and one at a time when a spinning hard disk is involved; adjustable under "Parallel copies"
 

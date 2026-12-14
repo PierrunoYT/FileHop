@@ -13,10 +13,14 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
-use copy::{Event, Options, Stats};
+use copy::{Event, Options, Progress, Stats};
 
 /// Oldest log lines are dropped past this count.
 const MAX_LOG_LINES: usize = 5000;
+/// Transfer speed is averaged over this much recent time.
+const SPEED_WINDOW: Duration = Duration::from_secs(5);
+/// How often the progress display refreshes while copying.
+const PROGRESS_REFRESH: Duration = Duration::from_millis(250);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -49,8 +53,80 @@ enum Msg {
 struct Job {
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     started: Instant,
     stats: Stats,
+    /// (time, processed bytes) within the last `SPEED_WINDOW`, oldest first.
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Job {
+    fn sample(&mut self, now: Instant) {
+        let done = self.progress.done_bytes.load(Ordering::Relaxed);
+        if self
+            .samples
+            .back()
+            .is_none_or(|&(t, _)| now - t >= PROGRESS_REFRESH)
+        {
+            self.samples.push_back((now, done));
+        }
+        while self.samples.len() > 2 && now - self.samples[0].0 > SPEED_WINDOW {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Bytes per second over the recent window; `None` until there is a second of data.
+    fn speed(&self) -> Option<f64> {
+        let (&(t0, b0), &(t1, b1)) = (self.samples.front()?, self.samples.back()?);
+        let secs = (t1 - t0).as_secs_f64();
+        (secs >= 1.0).then(|| b1.saturating_sub(b0) as f64 / secs)
+    }
+
+    /// Fraction done (`None` while the total is still being counted) and the bar text.
+    fn progress_view(&self) -> (Option<f32>, String) {
+        let p = &self.progress;
+        let scanned = p.scanned.load(Ordering::Acquire);
+        let done = p.done_bytes.load(Ordering::Relaxed);
+        let total = p.total_bytes.load(Ordering::Relaxed);
+        let done_files = p.done_files.load(Ordering::Relaxed);
+        let total_files = p.total_files.load(Ordering::Relaxed);
+
+        let mut parts = Vec::with_capacity(4);
+        let fraction = if scanned {
+            let fraction = if total > 0 {
+                done as f64 / total as f64
+            } else if total_files > 0 {
+                done_files as f64 / total_files as f64
+            } else {
+                1.0
+            };
+            let fraction = fraction.clamp(0.0, 1.0) as f32;
+            parts.push(format!(
+                "{:.0}% · {} of {}",
+                fraction * 100.0,
+                human_bytes(done),
+                human_bytes(total)
+            ));
+            parts.push(format!("{done_files} of {total_files} files"));
+            Some(fraction)
+        } else {
+            parts.push(format!(
+                "{} of {}+ (counting…)",
+                human_bytes(done),
+                human_bytes(total)
+            ));
+            parts.push(format!("{done_files} files"));
+            None
+        };
+        if let Some(speed) = self.speed() {
+            parts.push(format!("{}/s", human_bytes(speed as u64)));
+            if scanned && speed >= 1.0 {
+                let left = total.saturating_sub(done) as f64 / speed;
+                parts.push(format!("{} left", human_duration(left)));
+            }
+        }
+        (fraction, parts.join(" · "))
+    }
 }
 
 enum LogKind {
@@ -117,9 +193,11 @@ impl FileHop {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let progress = Arc::new(Progress::default());
+        let worker_progress = Arc::clone(&progress);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = copy::run(&opts, &worker_cancel, &mut |stats, event| {
+            let result = copy::run(&opts, &worker_cancel, &worker_progress, &mut |stats, event| {
                 let _ = tx.send(Msg::Event(stats.clone(), event));
                 ctx.request_repaint();
             });
@@ -132,11 +210,14 @@ impl FileHop {
             self.push_log(LogKind::Info, "Dry run: nothing will be written.".into());
         }
         self.status = "Copying…".into();
+        let started = Instant::now();
         self.job = Some(Job {
             rx,
             cancel,
-            started: Instant::now(),
+            progress,
+            started,
             stats: Stats::default(),
+            samples: VecDeque::from([(started, 0)]),
         });
     }
 
@@ -154,6 +235,7 @@ impl FileHop {
                 Msg::Done(result) => done = Some(result),
             }
         }
+        job.sample(Instant::now());
         let elapsed = job.started.elapsed();
         let cancelled = job.cancel.load(Ordering::Relaxed);
         let live = summary(&job.stats, elapsed);
@@ -205,7 +287,8 @@ fn describe(event: Event) -> (LogKind, String) {
 }
 
 fn summary(stats: &Stats, elapsed: Duration) -> String {
-    format!(
+    let secs = elapsed.as_secs_f64();
+    let mut line = format!(
         "{} files ({}), {} folders, {} symlinks, {} skipped, {} errors in {:.1}s",
         stats.files,
         human_bytes(stats.bytes),
@@ -213,14 +296,32 @@ fn summary(stats: &Stats, elapsed: Duration) -> String {
         stats.symlinks,
         stats.skipped,
         stats.errors,
-        elapsed.as_secs_f32(),
-    )
+        secs,
+    );
+    if secs >= 0.1 && stats.bytes > 0 {
+        line += &format!(" ({}/s average)", human_bytes((stats.bytes as f64 / secs) as u64));
+    }
+    line
+}
+
+/// Whole seconds, minutes or hours: "42 s", "3 min 05 s", "1 h 20 min".
+fn human_duration(secs: f64) -> String {
+    let secs = secs.ceil() as u64;
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min {:02} s", secs / 60, secs % 60),
+        _ => format!("{} h {:02} min", secs / 3600, secs % 3600 / 60),
+    }
 }
 
 impl eframe::App for FileHop {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_job();
         let busy = self.job.is_some();
+        if busy {
+            // Large files send no events for a long time; keep the speed and ETA live.
+            ui.ctx().request_repaint_after(PROGRESS_REFRESH);
+        }
 
         if !busy {
             let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
@@ -255,6 +356,15 @@ impl eframe::App for FileHop {
                 }
                 ui.label(&self.status);
             });
+            if let Some(job) = &self.job {
+                ui.add_space(4.0);
+                let (fraction, text) = job.progress_view();
+                ui.add(
+                    egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                        .text(text)
+                        .animate(fraction.is_none()),
+                );
+            }
             ui.add_space(6.0);
         });
 
