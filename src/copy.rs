@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::{self, Metadata};
@@ -85,6 +86,8 @@ pub fn run(
         cancel,
         on_event,
         pool: None,
+        in_flight: 0,
+        top_dsts: HashSet::new(),
         dir_perms: Vec::new(),
     };
     copier.emit(Event::Threads {
@@ -109,12 +112,12 @@ pub fn run(
                         // Separate statement: the lock is released before copying.
                         let job = job_rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
                         let Ok(job) = job else { break };
-                        if cancel.load(Ordering::Relaxed) {
-                            continue;
+                        if !cancel.load(Ordering::Relaxed) {
+                            copy_file(opts, &job.src, &job.dst, &job.meta, &mut |r| {
+                                let _ = report_tx.send(r);
+                            });
                         }
-                        copy_file(opts, &job.src, &job.dst, &job.meta, &mut |r| {
-                            let _ = report_tx.send(r);
-                        });
+                        let _ = report_tx.send(Report::JobDone);
                     }
                 });
             }
@@ -158,6 +161,8 @@ enum Report {
     Copied { src: PathBuf, dst: PathBuf, bytes: u64 },
     Skipped { path: PathBuf, reason: &'static str },
     Failed { path: PathBuf, message: String },
+    /// A worker finished a job (after its other reports).
+    JobDone,
 }
 
 impl Report {
@@ -181,6 +186,10 @@ struct Copier<'a> {
     on_event: &'a mut dyn FnMut(&Stats, Event),
     /// Present while copying in parallel; files go to its workers.
     pool: Option<Pool>,
+    /// Jobs sent to the pool that haven't reported `JobDone`.
+    in_flight: usize,
+    /// Top-level destinations so far, compared as the file system would.
+    top_dsts: HashSet<PathBuf>,
     /// Created directories whose permissions are applied once all files are in.
     dir_perms: Vec<(PathBuf, fs::Permissions)>,
 }
@@ -196,13 +205,32 @@ impl Copier<'_> {
             if self.cancelled() {
                 break;
             }
-            if dest_is_dir {
+            let dst = if dest_is_dir {
                 match entry_name(src) {
-                    Some(name) => self.copy_top(src, &opts.dest.join(name)),
-                    None => self.fail(src, "cannot determine file name"),
+                    Some(name) => opts.dest.join(name),
+                    None => {
+                        self.fail(src, "cannot determine file name");
+                        continue;
+                    }
                 }
             } else {
-                self.copy_top(src, &opts.dest);
+                opts.dest.clone()
+            };
+            // Two sources with the same name land on the same files. Let the
+            // earlier one finish first so the later one sees its files as
+            // existing, exactly as a sequential copy would, instead of racing it.
+            if !self.top_dsts.insert(dest_key(&dst)) {
+                self.wait_idle();
+            }
+            self.copy_top(src, &dst);
+        }
+    }
+
+    fn wait_idle(&mut self) {
+        while self.in_flight > 0 {
+            match self.pool.as_ref().map(|p| p.reports.recv()) {
+                Some(Ok(report)) => self.apply(report),
+                _ => break,
             }
         }
     }
@@ -215,6 +243,7 @@ impl Copier<'_> {
         };
         // Cannot fail: workers keep receiving until `jobs` is dropped.
         let _ = pool.jobs.send(FileJob { src, dst, meta });
+        self.in_flight += 1;
         while let Some(Ok(report)) = self.pool.as_ref().map(|p| p.reports.try_recv()) {
             self.apply(report);
         }
@@ -234,6 +263,10 @@ impl Copier<'_> {
             Report::Failed { path, message } => {
                 self.stats.errors += 1;
                 Event::Error { path, message }
+            }
+            Report::JobDone => {
+                self.in_flight -= 1;
+                return;
             }
         };
         self.emit(event);
@@ -451,6 +484,15 @@ fn copy_file(
             dst,
             format!("cannot preserve modification time: {e}"),
         ));
+    }
+}
+
+/// `path` as the file system compares it: case-insensitively on Windows.
+fn dest_key(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        path.to_string_lossy().to_lowercase().into()
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -812,6 +854,26 @@ mod tests {
             fs::set_permissions(dir, perms).unwrap();
         }
         assert_eq!((stats.files, stats.errors), (50, 0));
+    }
+
+    #[test]
+    fn parallel_sources_with_same_name_do_not_race() {
+        let t = TempDir::new();
+        for i in 0..100 {
+            t.write(&format!("a/sub/f{i}.txt"), "a");
+            t.write(&format!("b/sub/f{i}.txt"), "b");
+        }
+        fs::create_dir(t.path("out")).unwrap();
+        let mut o = opts(&[&t.path("a/sub"), &t.path("b/sub")], &t.path("out"));
+        o.recursive = true;
+        o.threads = 8;
+
+        let stats = run(&o).unwrap();
+
+        assert_eq!((stats.files, stats.skipped, stats.errors), (100, 100, 0));
+        for i in 0..100 {
+            assert_eq!(fs::read_to_string(t.path(&format!("out/sub/f{i}.txt"))).unwrap(), "a");
+        }
     }
 
     #[test]
