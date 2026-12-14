@@ -559,7 +559,8 @@ fn copy_file_counting(
             ctx.progress.done_bytes.fetch_add(n, Ordering::Relaxed);
             *counted += n;
         };
-        match os_copy(src, dst, ctx.cancel, on_bytes) {
+        let unbuffered = meta.len() >= UNBUFFERED_MIN;
+        match os_copy(src, dst, unbuffered, ctx.cancel, on_bytes) {
             Ok(n) => n,
             Err(_) if ctx.cancel.load(Ordering::Relaxed) => {
                 return report(Report::Skipped {
@@ -588,23 +589,31 @@ fn copy_file_counting(
     }
 }
 
+/// Files at least this large are copied without the OS file cache (Windows),
+/// so one huge copy doesn't evict everything else cached. Smaller files gain
+/// from the cache, so they keep using it.
+const UNBUFFERED_MIN: u64 = 1 << 30;
+
 /// The OS's own file copy, which carries over permissions. Reports copied
 /// bytes through `on_bytes` as they are written and returns the total.
 ///
 /// CopyFileExW (kernel-side copy, ODX offload on SMB, keeps timestamps and
-/// attributes) with a progress routine, which also lets `cancel` abort a large
-/// file midway; CopyFileExW then deletes the partial copy.
+/// attributes, sizes the destination up front) with a progress routine, which
+/// also lets `cancel` abort a large file midway; CopyFileExW then deletes the
+/// partial copy. `unbuffered` adds COPY_FILE_NO_BUFFERING.
 #[cfg(windows)]
 fn os_copy(
     src: &Path,
     dst: &Path,
+    unbuffered: bool,
     cancel: &AtomicBool,
     on_bytes: &mut dyn FnMut(u64),
 ) -> io::Result<u64> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+        COPY_FILE_NO_BUFFERING, CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        PROGRESS_CANCEL, PROGRESS_CONTINUE,
     };
 
     struct State<'a> {
@@ -653,7 +662,7 @@ fn os_copy(
             Some(routine),
             (&raw mut state).cast(),
             std::ptr::null_mut(),
-            0,
+            if unbuffered { COPY_FILE_NO_BUFFERING } else { 0 },
         )
     };
     if ok == 0 {
@@ -666,6 +675,7 @@ fn os_copy(
 fn os_copy(
     src: &Path,
     dst: &Path,
+    _unbuffered: bool,
     _cancel: &AtomicBool,
     on_bytes: &mut dyn FnMut(u64),
 ) -> io::Result<u64> {
@@ -1122,18 +1132,23 @@ mod tests {
     #[test]
     fn os_copy_reports_every_byte() {
         let t = TempDir::new();
-        let data = vec![1u8; (5 << 20) + 123];
+        // Not a multiple of the sector size, so unbuffered copying must handle the tail.
+        let data: Vec<u8> = (0..(5 << 20) + 123).map(|i| (i % 251) as u8).collect();
         fs::write(t.path("big.bin"), &data).unwrap();
-        let mut reported = 0;
-        let n = os_copy(
-            &t.path("big.bin"),
-            &t.path("copy.bin"),
-            &AtomicBool::new(false),
-            &mut |b| reported += b,
-        )
-        .unwrap();
-        assert_eq!((n, reported), (data.len() as u64, data.len() as u64));
-        assert_eq!(fs::read(t.path("copy.bin")).unwrap(), data);
+        for unbuffered in [false, true] {
+            let copy = t.path(&format!("copy-{unbuffered}.bin"));
+            let mut reported = 0;
+            let n = os_copy(
+                &t.path("big.bin"),
+                &copy,
+                unbuffered,
+                &AtomicBool::new(false),
+                &mut |b| reported += b,
+            )
+            .unwrap();
+            assert_eq!((n, reported), (data.len() as u64, data.len() as u64));
+            assert_eq!(fs::read(&copy).unwrap(), data);
+        }
     }
 
     #[cfg(windows)]
@@ -1144,6 +1159,7 @@ mod tests {
         let err = os_copy(
             &t.path("big.bin"),
             &t.path("copy.bin"),
+            false,
             &AtomicBool::new(true),
             &mut |_| {},
         );

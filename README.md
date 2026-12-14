@@ -12,6 +12,7 @@ A small desktop app for copying files and folders, built with Rust and [egui](ht
 - Live progress bar with bytes copied, files done, transfer speed and time left; on Windows it also moves while a large file is being copied
 - Cancel at any time (on Windows this also stops a large file midway and removes its partial copy), and a colour-coded log of copies, skips and errors
 - Uses the OS's native fast copy; preserves permissions and modification times
+- On Windows, files of 1 GiB or more bypass the OS file cache so they don't push other programs' cached data out of memory
 - Copies many files in parallel (16 at a time by default), and one at a time when a spinning hard disk is involved; adjustable under "Parallel copies"
 
 ### Safety checks

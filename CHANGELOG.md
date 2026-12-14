@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Average speed in the finished summary
 - On Windows, cancelling stops large files midway and removes the partial copy
 
+### Changed
+
+- On Windows, files of 1 GiB or more are copied without the OS file cache (COPY_FILE_NO_BUFFERING), so a huge copy no longer pushes everything else out of memory
+
 ## [0.1.0]
 
 ### Added
