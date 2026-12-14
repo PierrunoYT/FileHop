@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The window no longer freezes while a source on a slow or disconnected network share is listed: whether a source is a file or folder is looked up once, off the UI thread, and unreachable sources are marked
+- Copied folders keep their modification time instead of getting the time of the copy (like robocopy's `/DCOPY:T`)
 - Closing the window during a copy asks first ("Cancel copy and close" or "Keep copying") and then stops cleanly, instead of killing the copy and leaving a half-written file behind
 
 ## [0.1.0]

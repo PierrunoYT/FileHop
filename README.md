@@ -30,7 +30,8 @@ FileHop is one of the open-source desktop apps from [Pierruno](https://pierruno.
 - **Simple sources and destination.** Add files and folders with the pickers or drag them onto the
   window; copy into an existing folder or to a new file or folder path.
 - **The OS does the copying.** `CopyFileExW` on Windows (kernel-side copy, server-side offload on
-  SMB shares), `copy_file_range` or reflinks on Linux. Permissions and modification times are kept.
+  SMB shares), `copy_file_range` or reflinks on Linux. Permissions and modification times are kept,
+  for folders too.
 - **Parallel copies.** 16 files at a time on SSDs and network shares, one at a time when a spinning
   hard disk is involved, detected automatically. Choose 1–32 under **Parallel copies**.
 - **Progress with speed and time left.** Percentage, bytes and files done, speed over the last

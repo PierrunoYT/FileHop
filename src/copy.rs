@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::SystemTime;
 
 use crate::disk;
 
@@ -122,7 +123,7 @@ pub fn run(
         pool: None,
         in_flight: 0,
         top_dsts: HashSet::new(),
-        dir_perms: Vec::new(),
+        dirs_to_finish: Vec::new(),
     };
     copier.emit(Event::Threads {
         count: threads,
@@ -262,8 +263,16 @@ struct Copier<'a> {
     in_flight: usize,
     /// Top-level destinations so far, compared as the file system would.
     top_dsts: HashSet<PathBuf>,
-    /// Created directories whose permissions are applied once all files are in.
-    dir_perms: Vec<(PathBuf, fs::Permissions)>,
+    /// Copied directories whose time (and permissions, when created) are set
+    /// once all files are in.
+    dirs_to_finish: Vec<DirFinish>,
+}
+
+struct DirFinish {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    /// Only for directories this copy created; existing ones keep theirs.
+    perms: Option<fs::Permissions>,
 }
 
 impl Copier<'_> {
@@ -349,11 +358,19 @@ impl Copier<'_> {
     }
 
     /// Deepest first (they were recorded after their children), and only after
-    /// every file is written, so a read-only folder doesn't block its contents.
+    /// every file is written: writing into a folder changes its time, and a
+    /// read-only folder would block its contents.
     fn finish_dirs(&mut self) {
-        for (dir, perms) in std::mem::take(&mut self.dir_perms) {
-            if let Err(e) = fs::set_permissions(&dir, perms) {
-                self.fail(&dir, format!("cannot preserve permissions: {e}"));
+        for dir in std::mem::take(&mut self.dirs_to_finish) {
+            if let Some(mtime) = dir.mtime
+                && let Err(e) = set_dir_mtime(&dir.path, mtime)
+            {
+                self.fail(&dir.path, format!("cannot preserve folder time: {e}"));
+            }
+            if let Some(perms) = dir.perms
+                && let Err(e) = fs::set_permissions(&dir.path, perms)
+            {
+                self.fail(&dir.path, format!("cannot preserve permissions: {e}"));
             }
         }
     }
@@ -432,8 +449,12 @@ impl Copier<'_> {
             }
         }
 
-        if created && !self.opts.dry_run {
-            self.dir_perms.push((dst.to_path_buf(), meta.permissions()));
+        if !self.opts.dry_run {
+            self.dirs_to_finish.push(DirFinish {
+                path: dst.to_path_buf(),
+                mtime: meta.modified().ok(),
+                perms: created.then(|| meta.permissions()),
+            });
         }
     }
 
@@ -833,15 +854,36 @@ fn make_symlink(target: &Path, src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn set_mtime(path: &Path, mtime: std::time::SystemTime) -> io::Result<()> {
-    fs::File::open(path)?.set_times(fs::FileTimes::new().set_modified(mtime))
+fn set_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+    fs::File::open(path)?.set_modified(mtime)
+}
+
+#[cfg(not(windows))]
+fn set_dir_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+    set_mtime(path, mtime)
+}
+
+/// Directories open only with backup semantics; writing attributes is all
+/// that setting a time needs, so a read-only folder is no obstacle.
+#[cfg(windows)]
+fn set_dir_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    };
+
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?
+        .set_modified(mtime)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     fn run(opts: &Options) -> Result<Stats, String> {
         super::run(opts, &AtomicBool::new(false), &Progress::default(), &mut |_, _| {})
@@ -1059,6 +1101,32 @@ mod tests {
         run(&opts(&[&src], &dst)).unwrap();
 
         assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[test]
+    fn preserves_folder_times() {
+        let t = TempDir::new();
+        t.write("src/sub/a.txt", "a");
+        t.write("src/b.txt", "b");
+        fs::create_dir(t.path("out")).unwrap();
+        fs::create_dir(t.path("out/src")).unwrap(); // existing destination folder
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000);
+        // Children first: setting a time doesn't touch the parent's.
+        set_dir_mtime(&t.path("src/sub"), older).unwrap();
+        set_dir_mtime(&t.path("src"), old).unwrap();
+
+        for threads in [1, 8] {
+            let mut o = opts(&[&t.path("src")], &t.path("out"));
+            o.recursive = true;
+            o.threads = threads;
+            o.force = true;
+            assert_eq!(run(&o).unwrap().errors, 0);
+
+            let mtime = |rel: &str| fs::metadata(t.path(rel)).unwrap().modified().unwrap();
+            assert_eq!(mtime("out/src"), old, "{threads}");
+            assert_eq!(mtime("out/src/sub"), older, "{threads}");
+        }
     }
 
     #[test]
