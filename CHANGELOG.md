@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - "Overwrite if newer" treats modification times within 2 seconds as equal, so FAT drives and network shares that round times don't recopy unchanged files
 - On Windows, files of 1 GiB or more are copied without the OS file cache (COPY_FILE_NO_BUFFERING), so a huge copy no longer pushes everything else out of memory
 
+### Fixed
+
+- The window no longer freezes while a source on a slow or disconnected network share is listed: whether a source is a file or folder is looked up once, off the UI thread, and unreachable sources are marked
+
 ## [0.1.0]
 
 ### Added

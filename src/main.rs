@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -138,8 +138,22 @@ enum LogKind {
     Error,
 }
 
+/// What a source is, looked up once when it is added: checking on every frame
+/// would freeze the window on a slow or disconnected network share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    File,
+    Folder,
+    /// Dropped paths, until a worker thread has looked them up.
+    Checking,
+    Missing,
+}
+
 struct FileHop {
-    sources: Vec<PathBuf>,
+    sources: Vec<(PathBuf, SourceKind)>,
+    /// Kinds of dropped sources, looked up on worker threads.
+    kinds_tx: Sender<(PathBuf, SourceKind)>,
+    kinds_rx: Receiver<(PathBuf, SourceKind)>,
     dest: String,
     recursive: bool,
     overwrite: Overwrite,
@@ -153,8 +167,11 @@ struct FileHop {
 
 impl Default for FileHop {
     fn default() -> Self {
+        let (kinds_tx, kinds_rx) = mpsc::channel();
         Self {
             sources: Vec::new(),
+            kinds_tx,
+            kinds_rx,
             dest: String::new(),
             recursive: true,
             overwrite: Overwrite::Skip,
@@ -168,10 +185,38 @@ impl Default for FileHop {
 }
 
 impl FileHop {
-    fn add_sources(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    /// `kind` is known for dialog picks; `Checking` looks it up off the UI thread.
+    fn add_sources(
+        &mut self,
+        ctx: &egui::Context,
+        paths: impl IntoIterator<Item = PathBuf>,
+        kind: SourceKind,
+    ) {
         for path in paths {
-            if !self.sources.contains(&path) {
-                self.sources.push(path);
+            if self.sources.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            if kind == SourceKind::Checking {
+                let (tx, ctx, path) = (self.kinds_tx.clone(), ctx.clone(), path.clone());
+                thread::spawn(move || {
+                    let kind = match std::fs::metadata(&path) {
+                        Ok(m) if m.is_dir() => SourceKind::Folder,
+                        Ok(_) => SourceKind::File,
+                        Err(_) => SourceKind::Missing,
+                    };
+                    let _ = tx.send((path, kind));
+                    ctx.request_repaint();
+                });
+            }
+            self.sources.push((path, kind));
+        }
+    }
+
+    fn poll_kinds(&mut self) {
+        while let Ok((path, kind)) = self.kinds_rx.try_recv() {
+            // The source may have been removed meanwhile.
+            if let Some(entry) = self.sources.iter_mut().find(|(p, _)| *p == path) {
+                entry.1 = kind;
             }
         }
     }
@@ -191,7 +236,7 @@ impl FileHop {
             changed: self.overwrite == Overwrite::IfChanged,
             dry_run: self.dry_run,
             threads: self.threads,
-            sources: self.sources.clone(),
+            sources: self.sources.iter().map(|(p, _)| p.clone()).collect(),
             dest: PathBuf::from(self.dest.trim()),
         };
         let (tx, rx) = mpsc::channel();
@@ -279,6 +324,7 @@ fn describe(event: Event) -> (LogKind, String) {
 impl eframe::App for FileHop {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_job();
+        self.poll_kinds();
         let busy = self.job.is_some();
         if busy {
             // Large files send no events for a long time; keep the speed and ETA live.
@@ -294,7 +340,8 @@ impl eframe::App for FileHop {
                     .filter(|p| !p.as_os_str().is_empty())
                     .collect()
             });
-            self.add_sources(dropped);
+            let ctx = ui.ctx().clone();
+            self.add_sources(&ctx, dropped, SourceKind::Checking);
         }
 
         egui::Panel::top("controls").show(ui, |ui| {
@@ -361,12 +408,12 @@ impl FileHop {
             if ui.button("Add files…").clicked()
                 && let Some(files) = rfd::FileDialog::new().pick_files()
             {
-                self.add_sources(files);
+                self.add_sources(ui.ctx(), files, SourceKind::File);
             }
             if ui.button("Add folder…").clicked()
                 && let Some(folders) = rfd::FileDialog::new().pick_folders()
             {
-                self.add_sources(folders);
+                self.add_sources(ui.ctx(), folders, SourceKind::Folder);
             }
             if ui
                 .add_enabled(!self.sources.is_empty(), egui::Button::new("Clear"))
@@ -387,13 +434,21 @@ impl FileHop {
                 .max_height(140.0)
                 .show(ui, |ui| {
                     let mut remove = None;
-                    for (i, path) in self.sources.iter().enumerate() {
+                    for (i, (path, kind)) in self.sources.iter().enumerate() {
                         ui.horizontal(|ui| {
                             if ui.small_button("✖").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
-                            let icon = if path.is_dir() { "📁" } else { "📄" };
-                            ui.label(format!("{icon} {}", path.display()));
+                            let icon = match kind {
+                                SourceKind::File => "📄",
+                                SourceKind::Folder => "📁",
+                                SourceKind::Checking => "⏳",
+                                SourceKind::Missing => "⚠",
+                            };
+                            let label = ui.label(format!("{icon} {}", path.display()));
+                            if *kind == SourceKind::Missing {
+                                label.on_hover_text("Not found or not reachable right now");
+                            }
                         });
                     }
                     if let Some(i) = remove {
