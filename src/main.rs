@@ -163,6 +163,10 @@ struct FileHop {
     job: Option<Job>,
     log: VecDeque<(LogKind, String)>,
     status: String,
+    /// The window was asked to close during a copy; waiting for an answer.
+    confirm_close: bool,
+    /// Close once the cancelled copy has stopped.
+    close_when_stopped: bool,
 }
 
 impl Default for FileHop {
@@ -180,6 +184,8 @@ impl Default for FileHop {
             job: None,
             log: VecDeque::new(),
             status: "Add sources and pick a destination.".into(),
+            confirm_close: false,
+            close_when_stopped: false,
         }
     }
 }
@@ -322,10 +328,34 @@ fn describe(event: Event) -> (LogKind, String) {
 }
 
 impl eframe::App for FileHop {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Runs before every `ui` call and also while the window is minimized, so a
+    /// close request during a copy is always intercepted.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_job();
         self.poll_kinds();
+        if self.close_when_stopped && self.job.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.job.is_some() {
+            // Closing would kill the copy mid-file and leave a partial file behind.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.close_when_stopped {
+                // The prompt is drawn by `ui`, which does not run while minimized.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.confirm_close = true;
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let busy = self.job.is_some();
+        if !busy {
+            self.confirm_close = false;
+        }
+        if self.confirm_close {
+            self.confirm_close_ui(ui.ctx());
+        }
         if busy {
             // Large files send no events for a long time; keep the speed and ETA live.
             ui.ctx().request_repaint_after(PROGRESS_REFRESH);
@@ -402,6 +432,37 @@ impl eframe::App for FileHop {
 }
 
 impl FileHop {
+    fn confirm_close_ui(&mut self, ctx: &egui::Context) {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("confirm_close")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.heading("A copy is still running");
+            ui.label(if cfg!(windows) {
+                "Closing cancels it. Files already copied stay; files being \
+                 copied right now are removed."
+            } else {
+                "Closing cancels it. Files already copied stay; files being \
+                 copied right now are finished first."
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel copy and close").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Keep copying").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(close) = answer {
+            self.confirm_close = false;
+            if close && let Some(job) = &self.job {
+                job.cancel.store(true, Ordering::Relaxed);
+                self.close_when_stopped = true;
+            }
+        }
+    }
+
     fn controls_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong("Sources");

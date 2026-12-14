@@ -42,6 +42,7 @@ FileHop is one of the open-source desktop apps from [Pierruno](https://pierruno.
   doesn't push everything else out of memory. Paths longer than 260 characters work.
 - **Dry run.** See what would be copied, skipped or created without writing anything.
 - **Cancel at any time.** On Windows this also stops a large file midway and removes the partial copy.
+  Closing the window during a copy asks first, then cancels cleanly.
 - **Log.** Colour-coded copies, skips and errors, and a summary with the average speed.
 - **Recursive copies.** Symlinks inside folders are recreated as symlinks.
 
