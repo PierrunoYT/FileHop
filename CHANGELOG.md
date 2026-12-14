@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Average speed in the finished summary
 - On Windows, cancelling stops large files midway and removes the partial copy
 - "Overwrite if changed": copies only when size or modification time differ, so repeated syncs skip identical files
+- `filehop-cli` command-line tool with an indicatif progress bar, `--threads`, `--overwrite`, `--dry-run`, `--verbose`, `--quiet`, Ctrl+C cancellation and exit codes
 
 ### Changed
 

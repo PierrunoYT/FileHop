@@ -7,7 +7,10 @@ license = "GPL-3.0-or-later"
 readme = "README.md"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.4"
 eframe = "0.38.0"
+indicatif = "0.18.6"
 rfd = "0.18.0"
 
 [target.'cfg(windows)'.dependencies]

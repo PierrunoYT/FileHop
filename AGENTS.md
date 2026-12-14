@@ -4,8 +4,10 @@ Rust (edition 2024) desktop app for copying files and folders, built on eframe/e
 
 ## Layout
 
-Single binary crate `filehop`:
+Library crate `filehop` (`src/lib.rs`: `copy`, `format`, private `disk`) shared by two binaries:
 
+- `src/bin/filehop-cli.rs` — command line (clap, indicatif): options map onto `copy::Options`; a thread redraws the bar from `Progress` every 100 ms; Ctrl+C sets the cancel flag (ctrlc). Exit codes 0/1/2/130, tested in `tests/cli.rs`.
+- `src/format.rs` — texts shared by both front ends: `event_text`, `summary`, `human_bytes`, `human_duration`.
 - `src/main.rs` — GUI: `FileHop` state, `App::ui`, source list (pickers, drag-and-drop), destination, options ("Include folder contents", "Dry run", existing-file handling, "Parallel copies"). `start` runs `copy::run` on a worker thread; `poll_job` drains its `Msg`s each frame. `Job` samples `Progress` for the progress bar, speed (last 5 s) and time left.
 - `src/copy.rs` — copy engine. `run(opts, cancel, progress, on_event)`: the folder walk (directory creation, symlinks) stays on the calling thread; regular files go to a worker pool (`Options::threads`, 0 = auto) or are copied inline with 1 thread. A scan thread totals bytes/files into `Progress` alongside the copy. Workers send `Report`s back; only the walker touches `Stats` and calls `on_event`. Sources sharing a destination name wait for in-flight copies (`wait_idle`). Folder permissions are applied last (`finish_dirs`).
 - `os_copy` in `src/copy.rs`: Windows uses `CopyFileExW` with a progress routine (byte progress inside large files, cancel aborts and removes the partial copy, `\\?\` prefix past MAX_PATH via `wide_path`); elsewhere `fs::copy`.

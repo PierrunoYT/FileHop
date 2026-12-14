@@ -31,6 +31,23 @@ cargo run --release
 
 The release binary is written to `target/release/filehop` (`filehop.exe` on Windows) and starts without a console window on Windows.
 
+## Command line
+
+`filehop-cli` (`target/release/filehop-cli`) runs the same copy engine from a terminal, with a progress bar showing bytes, speed and time left:
+
+```sh
+filehop-cli [OPTIONS] <SOURCE>... <DEST>
+
+  -t, --threads <N>        files copied at once (default: 1 on spinning disks, 16 otherwise)
+  -o, --overwrite <MODE>   skip (default) | always | newer | changed
+  -n, --dry-run            report what would happen without writing anything
+      --no-recursive       refuse folder sources
+  -v, --verbose            print every copied file, created folder and skipped file
+  -q, --quiet              hide the progress bar
+```
+
+Errors go to stderr, the summary to stdout. Exit codes: 0 done, 1 some paths failed, 2 invalid request, 130 cancelled with Ctrl+C.
+
 Run the tests with:
 
 ```sh

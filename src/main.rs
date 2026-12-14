@@ -1,8 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod copy;
-mod disk;
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
-use copy::{Event, Options, Progress, Stats};
+use filehop::copy::{self, Event, Options, Progress, Stats};
+use filehop::format::{event_text, human_bytes, human_duration, summary};
 
 /// Oldest log lines are dropped past this count.
 const MAX_LOG_LINES: usize = 5000;
@@ -266,54 +264,12 @@ impl FileHop {
 }
 
 fn describe(event: Event) -> (LogKind, String) {
-    match event {
-        Event::Threads { count: 1, reason } => {
-            (LogKind::Info, format!("Copying one file at a time ({reason})."))
-        }
-        Event::Threads { count, reason } => (
-            LogKind::Info,
-            format!("Copying {count} files at a time ({reason})."),
-        ),
-        Event::Copied { src, dst } => (
-            LogKind::Info,
-            format!("{} → {}", src.display(), dst.display()),
-        ),
-        Event::CreatedDir(dir) => (LogKind::Info, format!("Created {}", dir.display())),
-        Event::Skipped { path, reason } => {
-            (LogKind::Skip, format!("Skipped {}: {reason}", path.display()))
-        }
-        Event::Error { path, message } => {
-            (LogKind::Error, format!("{}: {message}", path.display()))
-        }
-    }
-}
-
-fn summary(stats: &Stats, elapsed: Duration) -> String {
-    let secs = elapsed.as_secs_f64();
-    let mut line = format!(
-        "{} files ({}), {} folders, {} symlinks, {} skipped, {} errors in {:.1}s",
-        stats.files,
-        human_bytes(stats.bytes),
-        stats.dirs,
-        stats.symlinks,
-        stats.skipped,
-        stats.errors,
-        secs,
-    );
-    if secs >= 0.1 && stats.bytes > 0 {
-        line += &format!(" ({}/s average)", human_bytes((stats.bytes as f64 / secs) as u64));
-    }
-    line
-}
-
-/// Whole seconds, minutes or hours: "42 s", "3 min 05 s", "1 h 20 min".
-fn human_duration(secs: f64) -> String {
-    let secs = secs.ceil() as u64;
-    match secs {
-        0..60 => format!("{secs} s"),
-        60..3600 => format!("{} min {:02} s", secs / 60, secs % 60),
-        _ => format!("{} h {:02} min", secs / 3600, secs % 3600 / 60),
-    }
+    let kind = match event {
+        Event::Skipped { .. } => LogKind::Skip,
+        Event::Error { .. } => LogKind::Error,
+        _ => LogKind::Info,
+    };
+    (kind, event_text(&event))
 }
 
 impl eframe::App for FileHop {
@@ -498,16 +454,3 @@ impl FileHop {
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
-}
