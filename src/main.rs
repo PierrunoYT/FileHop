@@ -43,6 +43,7 @@ enum Overwrite {
     Skip,
     Always,
     IfNewer,
+    IfChanged,
 }
 
 enum Msg {
@@ -185,6 +186,7 @@ impl FileHop {
             recursive: self.recursive,
             force: self.overwrite == Overwrite::Always,
             update: self.overwrite == Overwrite::IfNewer,
+            changed: self.overwrite == Overwrite::IfChanged,
             dry_run: self.dry_run,
             threads: self.threads,
             sources: self.sources.clone(),
@@ -466,6 +468,11 @@ impl FileHop {
             ui.radio_value(&mut self.overwrite, Overwrite::Skip, "Skip");
             ui.radio_value(&mut self.overwrite, Overwrite::Always, "Overwrite");
             ui.radio_value(&mut self.overwrite, Overwrite::IfNewer, "Overwrite if newer");
+            ui.radio_value(&mut self.overwrite, Overwrite::IfChanged, "Overwrite if changed")
+                .on_hover_text(
+                    "Copy when size or modification time differ; skip identical files. \
+                     Times within 2 seconds count as equal.",
+                );
         });
         ui.horizontal(|ui| {
             ui.label("Parallel copies:");

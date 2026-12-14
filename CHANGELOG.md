@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Progress bar with percentage, bytes and files done, transfer speed (over the last 5 seconds) and estimated time left; the total is counted alongside the copy. On Windows it updates while a large file is being copied
 - Average speed in the finished summary
 - On Windows, cancelling stops large files midway and removes the partial copy
+- "Overwrite if changed": copies only when size or modification time differ, so repeated syncs skip identical files
 
 ### Changed
 
+- "Overwrite if newer" treats modification times within 2 seconds as equal, so FAT drives and network shares that round times don't recopy unchanged files
 - On Windows, files of 1 GiB or more are copied without the OS file cache (COPY_FILE_NO_BUFFERING), so a huge copy no longer pushes everything else out of memory
 
 ## [0.1.0]

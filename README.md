@@ -7,7 +7,7 @@ A small desktop app for copying files and folders, built with Rust and [egui](ht
 - Add sources with file/folder pickers or by dragging them onto the window
 - Copy into an existing folder, or to a new file/folder path
 - Recursive folder copies; symlinks inside folders are recreated as symlinks
-- Existing files: skip, overwrite, or overwrite only if the source is newer
+- Existing files: skip, overwrite, overwrite only if the source is newer, or overwrite only if size or modification time differ (fast repeated syncs; times within 2 seconds count as equal, for FAT drives and network shares)
 - Dry run to preview what would be copied
 - Live progress bar with bytes copied, files done, transfer speed and time left; on Windows it also moves while a large file is being copied
 - Cancel at any time (on Windows this also stops a large file midway and removes its partial copy), and a colour-coded log of copies, skips and errors

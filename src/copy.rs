@@ -23,6 +23,9 @@ pub struct Options {
     pub force: bool,
     /// Overwrite only when the source is newer than the existing file.
     pub update: bool,
+    /// Overwrite only when size or modification time differ (robocopy's
+    /// default), times within `MTIME_TOLERANCE` counting as equal.
+    pub changed: bool,
     /// Report what would happen without writing anything.
     pub dry_run: bool,
     /// Files copied at once. 0 picks automatically: 1 when a source or the
@@ -531,7 +534,9 @@ fn copy_file_counting(
                     format!("'{}' is the same file", dst.display()),
                 ));
             }
-            let skip = if opts.update {
+            let skip = if opts.changed {
+                is_unchanged(meta, &dst_meta).then_some("unchanged (same size and time)")
+            } else if opts.update {
                 (!is_newer(meta, &dst_meta)).then_some("destination is not older")
             } else {
                 (!opts.force).then_some("already exists")
@@ -756,11 +761,26 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// FAT stores times in 2-second steps and some network shares round them, so
+/// closer times count as equal; otherwise every sync to them would recopy.
+const MTIME_TOLERANCE: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn is_newer(src: &Metadata, dst: &Metadata) -> bool {
     match (src.modified(), dst.modified()) {
-        (Ok(s), Ok(d)) => s > d,
+        (Ok(s), Ok(d)) => s.duration_since(d).is_ok_and(|ahead| ahead > MTIME_TOLERANCE),
         _ => true,
     }
+}
+
+fn is_unchanged(src: &Metadata, dst: &Metadata) -> bool {
+    src.len() == dst.len()
+        && match (src.modified(), dst.modified()) {
+            (Ok(s), Ok(d)) => {
+                let diff = s.duration_since(d).unwrap_or_else(|e| e.duration());
+                diff <= MTIME_TOLERANCE
+            }
+            _ => false,
+        }
 }
 
 /// Makes an existing destination file writable by `fs::copy`: symlinks are
@@ -962,6 +982,51 @@ mod tests {
 
         assert_eq!(stats.errors, 0);
         assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+    }
+
+    #[test]
+    fn changed_copies_on_size_or_time_difference() {
+        let t = TempDir::new();
+        let now = SystemTime::now();
+        let check = |src_text: &str, src_age: i64, expect_copy: bool| {
+            let src = t.write("src.txt", src_text);
+            let dst = t.write("dst.txt", "same");
+            let at = |secs: i64| {
+                if secs >= 0 {
+                    now - Duration::from_secs(secs as u64)
+                } else {
+                    now + Duration::from_secs((-secs) as u64)
+                }
+            };
+            set_mtime_for_test(&src, at(src_age));
+            set_mtime_for_test(&dst, now);
+            let mut o = opts(&[&src], &dst);
+            o.changed = true;
+            let stats = run(&o).unwrap();
+            assert_eq!(stats.files == 1, expect_copy, "{src_text} {src_age}");
+            assert_eq!(stats.skipped == 1, !expect_copy, "{src_text} {src_age}");
+        };
+        check("same", 0, false); // unchanged
+        check("same", 1, false); // within tolerance (FAT rounding)
+        check("same", -1, false);
+        check("same", -3600, true); // edited
+        check("same", 3600, true); // older version restored
+        check("sam", 0, true); // smaller, same time (e.g. truncated earlier copy)
+        check("longer", 0, true);
+        check("diff", 0, false); // same size and time: content isn't compared
+    }
+
+    #[test]
+    fn update_ignores_differences_within_tolerance() {
+        let t = TempDir::new();
+        let src = t.write("src.txt", "new");
+        let dst = t.write("dst.txt", "old");
+        let now = SystemTime::now();
+        set_mtime_for_test(&src, now + Duration::from_secs(1));
+        set_mtime_for_test(&dst, now);
+        let mut o = opts(&[&src], &dst);
+        o.update = true;
+        assert_eq!(run(&o).unwrap().skipped, 1);
     }
 
     #[test]
