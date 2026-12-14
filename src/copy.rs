@@ -4,11 +4,11 @@ use std::fmt::Display;
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::disk;
 
@@ -62,8 +62,8 @@ pub struct Stats {
 /// `run` works; read them at any time.
 #[derive(Debug, Default)]
 pub struct Progress {
-    /// Size and count of the regular files the copy covers, counted by a scan
-    /// that runs alongside the copy. Final once `scanned` is set.
+    /// Size and count of the regular files the copy covers, counted by the
+    /// listing that runs ahead of the copy. Final once `scanned` is set.
     pub total_bytes: AtomicU64,
     pub total_files: AtomicU64,
     pub scanned: AtomicBool,
@@ -123,6 +123,7 @@ pub fn run(
         pool: None,
         in_flight: 0,
         top_dsts: HashSet::new(),
+        dirs: Vec::new(),
         dirs_to_finish: Vec::new(),
     };
     copier.emit(Event::Threads {
@@ -130,15 +131,29 @@ pub fn run(
         reason,
     });
 
-    // The walk (directory creation, symlinks) stays on this thread so parents
-    // exist before their files; workers only copy files.
+    // One thread lists the sources (each folder read once) and counts the
+    // totals as it goes; this thread follows the listing, creating folders and
+    // symlinks so parents exist before their files; workers only copy files.
+    let queued = AtomicUsize::new(0);
+    let (list_tx, list_rx) = mpsc::channel();
+    let listing = Listing {
+        rx: list_rx,
+        queued: &queued,
+    };
     let (jobs, job_rx) = mpsc::sync_channel::<FileJob>(threads * 2);
     let job_rx = Mutex::new(job_rx);
     let (report_tx, reports) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(|| scan(opts, cancel, progress));
+        let lister = Lister {
+            opts,
+            cancel,
+            progress,
+            tx: list_tx,
+            queued: &queued,
+        };
+        scope.spawn(move || lister.run());
         if threads == 1 {
-            copier.copy_sources(dest_is_dir);
+            copier.copy_listing(listing, dest_is_dir);
         } else {
             for _ in 0..threads {
                 let job_rx = &job_rx;
@@ -160,7 +175,7 @@ pub fn run(
             drop(report_tx);
 
             copier.pool = Some(Pool { jobs, reports });
-            copier.copy_sources(dest_is_dir);
+            copier.copy_listing(listing, dest_is_dir);
             let Pool { jobs, reports } = copier.pool.take().expect("pool set above");
             drop(jobs);
             // Ends once every worker has finished and dropped its sender.
@@ -173,40 +188,147 @@ pub fn run(
     Ok(copier.stats)
 }
 
-/// Totals the regular files the copy covers, the way `Copier` walks them.
-fn scan(opts: &Options, cancel: &AtomicBool, progress: &Progress) {
-    fn add(progress: &Progress, meta: &Metadata) {
-        progress.total_bytes.fetch_add(meta.len(), Ordering::Relaxed);
-        progress.total_files.fetch_add(1, Ordering::Relaxed);
-    }
-    fn walk(dir: &Path, cancel: &AtomicBool, progress: &Progress) {
-        let Ok(entries) = fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                walk(&entry.path(), cancel, progress);
-            } else if !ft.is_symlink() {
-                add(progress, &meta);
-            }
-        }
+/// How far the listing may run ahead of the copy, in entries (~200 bytes
+/// each). Beyond this the totals stay incomplete until the copy catches up,
+/// but memory stays bounded for trees of any size.
+const LIST_AHEAD: usize = 1 << 17;
+
+/// One step of the depth-first walk over the sources, in copy order.
+enum Listed {
+    /// A selected source (symlinks followed). If it is a folder and the copy
+    /// is recursive, its contents and a `DirEnd` follow.
+    Top { src: PathBuf, meta: io::Result<Metadata> },
+    /// A subfolder; its contents and a `DirEnd` follow.
+    Dir { name: OsString, meta: Metadata },
+    File { name: OsString, meta: Metadata },
+    Symlink { name: OsString },
+    DirEnd,
+    /// Reading a folder, or one of its entries, failed.
+    Error { path: PathBuf, err: io::Error },
+}
+
+/// Walks the sources once, counting totals into `progress` as it goes, and
+/// sends every entry to the copier.
+struct Lister<'a> {
+    opts: &'a Options,
+    cancel: &'a AtomicBool,
+    progress: &'a Progress,
+    tx: Sender<Listed>,
+    /// Entries sent but not yet taken by the copier.
+    queued: &'a AtomicUsize,
+}
+
+impl Lister<'_> {
+    fn run(self) {
+        self.list_sources();
+        self.progress.scanned.store(true, Ordering::Release);
     }
 
-    for src in &opts.sources {
-        match fs::metadata(src) {
-            Ok(meta) if meta.is_dir() => {
-                if opts.recursive {
-                    walk(src, cancel, progress);
-                }
+    fn list_sources(&self) -> Option<()> {
+        for src in &self.opts.sources {
+            let meta = fs::metadata(src);
+            let walk = self.opts.recursive && meta.as_ref().is_ok_and(|m| m.is_dir());
+            if let Ok(m) = &meta
+                && !m.is_dir()
+            {
+                self.count(m);
             }
-            Ok(meta) => add(progress, &meta),
-            Err(_) => {}
+            self.send(Listed::Top {
+                src: src.clone(),
+                meta,
+            })?;
+            if walk {
+                self.list_dir(src)?;
+                self.send(Listed::DirEnd)?;
+            }
         }
+        Some(())
     }
-    progress.scanned.store(true, Ordering::Release);
+
+    /// `None`: stop (cancelled, or the copier is gone).
+    fn list_dir(&self, dir: &Path) -> Option<()> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return self.send(Listed::Error {
+                    path: dir.to_path_buf(),
+                    err,
+                });
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    self.send(Listed::Error {
+                        path: dir.to_path_buf(),
+                        err,
+                    })?;
+                    continue;
+                }
+            };
+            // DirEntry::metadata does not follow symlinks and is cached on Windows.
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    self.send(Listed::Error {
+                        path: entry.path(),
+                        err,
+                    })?;
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                self.send(Listed::Symlink { name })?;
+            } else if ft.is_dir() {
+                self.send(Listed::Dir { name, meta })?;
+                self.list_dir(&entry.path())?;
+                self.send(Listed::DirEnd)?;
+            } else {
+                self.count(&meta);
+                self.send(Listed::File { name, meta })?;
+            }
+        }
+        Some(())
+    }
+
+    fn count(&self, meta: &Metadata) {
+        self.progress.total_bytes.fetch_add(meta.len(), Ordering::Relaxed);
+        self.progress.total_files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn send(&self, item: Listed) -> Option<()> {
+        // Only reached when a huge tree is listed far faster than it is copied.
+        while self.queued.load(Ordering::Relaxed) >= LIST_AHEAD {
+            if self.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        self.tx.send(item).ok()
+    }
+}
+
+/// The copier's end of the listing.
+struct Listing<'a> {
+    rx: Receiver<Listed>,
+    queued: &'a AtomicUsize,
+}
+
+impl Iterator for Listing<'_> {
+    type Item = Listed;
+
+    fn next(&mut self) -> Option<Listed> {
+        let item = self.rx.recv().ok()?;
+        self.queued.fetch_sub(1, Ordering::Relaxed);
+        Some(item)
+    }
 }
 
 fn auto_threads(opts: &Options) -> (usize, &'static str) {
@@ -263,9 +385,19 @@ struct Copier<'a> {
     in_flight: usize,
     /// Top-level destinations so far, compared as the file system would.
     top_dsts: HashSet<PathBuf>,
+    /// Folders the listing is inside of, innermost last; `None` for one that
+    /// is not copied (refused or not creatable), so its contents are skipped.
+    dirs: Vec<Option<OpenDir>>,
     /// Copied directories whose time (and permissions, when created) are set
     /// once all files are in.
     dirs_to_finish: Vec<DirFinish>,
+}
+
+struct OpenDir {
+    src: PathBuf,
+    dst: PathBuf,
+    /// `None` in a dry run.
+    finish: Option<DirFinish>,
 }
 
 struct DirFinish {
@@ -280,31 +412,66 @@ impl Copier<'_> {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    fn copy_sources(&mut self, dest_is_dir: bool) {
-        let opts = self.opts;
-        for src in &opts.sources {
+    /// Follows the listing to its end, or until cancelled (dropping it then
+    /// stops the lister).
+    fn copy_listing(&mut self, listing: Listing, dest_is_dir: bool) {
+        for item in listing {
             if self.cancelled() {
                 break;
             }
-            let dst = if dest_is_dir {
-                match entry_name(src) {
-                    Some(name) => opts.dest.join(name),
-                    None => {
-                        self.fail(src, "cannot determine file name");
-                        continue;
+            match item {
+                Listed::Top { src, meta } => {
+                    let walks = self.opts.recursive && meta.as_ref().is_ok_and(|m| m.is_dir());
+                    let dir = self.copy_top(src, meta, dest_is_dir);
+                    if walks {
+                        self.dirs.push(dir);
                     }
                 }
-            } else {
-                opts.dest.clone()
-            };
-            // Two sources with the same name land on the same files. Let the
-            // earlier one finish first so the later one sees its files as
-            // existing, exactly as a sequential copy would, instead of racing it.
-            if !self.top_dsts.insert(dest_key(&dst)) {
-                self.wait_idle();
+                Listed::Dir { name, meta } => {
+                    let dir = match self.child(&name) {
+                        Some((src, dst)) => self.open_dir(src, dst, &meta),
+                        None => None,
+                    };
+                    self.dirs.push(dir);
+                }
+                Listed::File { name, meta } => match self.child(&name) {
+                    Some((src, dst)) => self.file(src, dst, meta),
+                    None => {
+                        // Not copied, but part of the totals.
+                        let progress = self.progress;
+                        progress.done_bytes.fetch_add(meta.len(), Ordering::Relaxed);
+                        progress.done_files.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                Listed::Symlink { name } => {
+                    if let Some((src, dst)) = self.child(&name) {
+                        self.copy_symlink(&src, &dst);
+                    }
+                }
+                Listed::DirEnd => {
+                    if let Some(Some(OpenDir {
+                        finish: Some(finish),
+                        ..
+                    })) = self.dirs.pop()
+                    {
+                        self.dirs_to_finish.push(finish);
+                    }
+                }
+                Listed::Error { path, err } => {
+                    // Inside a folder that isn't copied, its errors are noise.
+                    if matches!(self.dirs.last(), Some(Some(_))) {
+                        self.fail(&path, err);
+                    }
+                }
             }
-            self.copy_top(src, &dst);
         }
+    }
+
+    /// Source and destination of an entry of the current folder, or `None`
+    /// when that folder isn't copied.
+    fn child(&self, name: &OsString) -> Option<(PathBuf, PathBuf)> {
+        let dir = self.dirs.last()?.as_ref()?;
+        Some((dir.src.join(name), dir.dst.join(name)))
     }
 
     fn wait_idle(&mut self) {
@@ -375,87 +542,91 @@ impl Copier<'_> {
         }
     }
 
-    /// Selected sources: symlinks are followed.
-    fn copy_top(&mut self, src: &Path, dst: &Path) {
-        let meta = match fs::metadata(src) {
+    /// A selected source (symlinks followed). Returns the open folder when it
+    /// is a folder being copied.
+    fn copy_top(
+        &mut self,
+        src: PathBuf,
+        meta: io::Result<Metadata>,
+        dest_is_dir: bool,
+    ) -> Option<OpenDir> {
+        let opts = self.opts;
+        let dst = if dest_is_dir {
+            match entry_name(&src) {
+                Some(name) => opts.dest.join(name),
+                None => {
+                    self.fail(&src, "cannot determine file name");
+                    return None;
+                }
+            }
+        } else {
+            opts.dest.clone()
+        };
+        // Two sources with the same name land on the same files. Let the
+        // earlier one finish first so the later one sees its files as
+        // existing, exactly as a sequential copy would, instead of racing it.
+        if !self.top_dsts.insert(dest_key(&dst)) {
+            self.wait_idle();
+        }
+        let meta = match meta {
             Ok(m) => m,
-            Err(e) => return self.fail(src, e),
+            Err(e) => {
+                self.fail(&src, e);
+                return None;
+            }
         };
         if !meta.is_dir() {
-            return self.file(src.to_path_buf(), dst.to_path_buf(), meta);
+            self.file(src, dst, meta);
+            return None;
         }
-        if !self.opts.recursive {
-            return self.fail(src, "is a folder (enable \"Include folder contents\")");
+        if !opts.recursive {
+            self.fail(&src, "is a folder (enable \"Include folder contents\")");
+            return None;
         }
-        match is_within(src, dst) {
-            Ok(false) => self.copy_dir(src, dst, &meta),
-            Ok(true) => self.fail(
-                src,
-                format!("cannot copy a directory into itself ('{}')", dst.display()),
-            ),
-            Err(e) => self.fail(src, e),
+        match is_within(&src, &dst) {
+            Ok(false) => self.open_dir(src, dst, &meta),
+            Ok(true) => {
+                let msg = format!("cannot copy a directory into itself ('{}')", dst.display());
+                self.fail(&src, msg);
+                None
+            }
+            Err(e) => {
+                self.fail(&src, e);
+                None
+            }
         }
     }
 
-    fn copy_dir(&mut self, src: &Path, dst: &Path, meta: &Metadata) {
-        let created = match fs::symlink_metadata(dst) {
+    /// Creates the destination folder if needed; `None` when it can't be used.
+    fn open_dir(&mut self, src: PathBuf, dst: PathBuf, meta: &Metadata) -> Option<OpenDir> {
+        let created = match fs::symlink_metadata(&dst) {
             Ok(m) if m.is_dir() => false,
-            Ok(_) => return self.fail(dst, "cannot overwrite non-directory with directory"),
+            Ok(_) => {
+                self.fail(&dst, "cannot overwrite non-directory with directory");
+                return None;
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 if !self.opts.dry_run
-                    && let Err(e) = fs::create_dir(dst)
+                    && let Err(e) = fs::create_dir(&dst)
                 {
-                    return self.fail(dst, e);
+                    self.fail(&dst, e);
+                    return None;
                 }
                 self.stats.dirs += 1;
-                self.emit(Event::CreatedDir(dst.to_path_buf()));
+                self.emit(Event::CreatedDir(dst.clone()));
                 true
             }
-            Err(e) => return self.fail(dst, e),
-        };
-
-        let entries = match fs::read_dir(src) {
-            Ok(entries) => entries,
-            Err(e) => return self.fail(src, e),
-        };
-        for entry in entries {
-            if self.cancelled() {
-                return;
+            Err(e) => {
+                self.fail(&dst, e);
+                return None;
             }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    self.fail(src, e);
-                    continue;
-                }
-            };
-            let child_src = entry.path();
-            // DirEntry::metadata does not follow symlinks and is cached on Windows.
-            let child_meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    self.fail(&child_src, e);
-                    continue;
-                }
-            };
-            let child_dst = dst.join(entry.file_name());
-            let ft = child_meta.file_type();
-            if ft.is_symlink() {
-                self.copy_symlink(&child_src, &child_dst);
-            } else if ft.is_dir() {
-                self.copy_dir(&child_src, &child_dst, &child_meta);
-            } else {
-                self.file(child_src, child_dst, child_meta);
-            }
-        }
-
-        if !self.opts.dry_run {
-            self.dirs_to_finish.push(DirFinish {
-                path: dst.to_path_buf(),
-                mtime: meta.modified().ok(),
-                perms: created.then(|| meta.permissions()),
-            });
-        }
+        };
+        let finish = (!self.opts.dry_run).then(|| DirFinish {
+            path: dst.clone(),
+            mtime: meta.modified().ok(),
+            perms: created.then(|| meta.permissions()),
+        });
+        Some(OpenDir { src, dst, finish })
     }
 
     fn copy_symlink(&mut self, src: &Path, dst: &Path) {
@@ -1146,13 +1317,18 @@ mod tests {
     fn refuses_to_copy_directory_into_itself() {
         let t = TempDir::new();
         t.write("src/a.txt", "a");
+        t.write("src/sub/b.txt", "bb");
         let mut o = opts(&[&t.path("src")], &t.path("src/inner"));
         o.recursive = true;
+        let progress = Progress::default();
 
-        let stats = run(&o).unwrap();
+        let stats = super::run(&o, &AtomicBool::new(false), &progress, &mut |_, _| {}).unwrap();
 
         assert_eq!(stats.errors, 1);
         assert!(!t.path("src/inner").exists());
+        // The refused files still count as processed, so the bar ends full.
+        assert_eq!(progress.done_files.load(Ordering::Relaxed), 2);
+        assert_eq!(progress.done_bytes.load(Ordering::Relaxed), 3);
     }
 
     #[test]
