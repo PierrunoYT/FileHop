@@ -26,7 +26,11 @@ fn main() -> eframe::Result {
             .with_title("FileHop")
             .with_inner_size([760.0, 600.0])
             .with_min_inner_size([520.0, 400.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("valid icon PNG"),
+            ),
         ..Default::default()
     };
     eframe::run_native(
