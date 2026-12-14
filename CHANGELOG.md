@@ -15,11 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - "Overwrite if changed": copies only when size or modification time differ, so repeated syncs skip identical files
 - App icon (window, taskbar and both `.exe` files)
 - `filehop-cli` command-line tool with an indicatif progress bar, `--threads`, `--overwrite`, `--dry-run`, `--verbose`, `--quiet`, Ctrl+C cancellation and exit codes
+- "Bypass the file cache for files of 1 GiB or more" setting (on by default) and `filehop-cli --cache-large-files`, for when speed matters more than keeping other files cached
 
 ### Changed
 
 - "Overwrite if newer" treats modification times within 2 seconds as equal, so FAT drives and network shares that round times don't recopy unchanged files
-- On Windows, files of 1 GiB or more are copied without the OS file cache (COPY_FILE_NO_BUFFERING), so a huge copy no longer pushes everything else out of memory
+- On Windows, files of 1 GiB or more on local disks are copied without the OS file cache (COPY_FILE_NO_BUFFERING), so a huge copy no longer pushes everything else out of memory. Copies to or from network shares (UNC paths, mapped drives) keep the cache: over SMB, unbuffered copies of a 2 GiB file ran at about 30 MiB/s against 90–200 MiB/s cached
 
 ### Fixed
 

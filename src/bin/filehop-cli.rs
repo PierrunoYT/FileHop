@@ -38,6 +38,11 @@ struct Args {
     /// Report what would happen without writing anything.
     #[arg(short = 'n', long)]
     dry_run: bool,
+    /// Copy files of 1 GiB or more through the OS file cache too (Windows; by
+    /// default they bypass it on local disks, so a huge copy doesn't push
+    /// everything else out of memory; network shares always use the cache).
+    #[arg(long)]
+    cache_large_files: bool,
     /// Print every copied file, created folder and skipped file.
     #[arg(short, long)]
     verbose: bool,
@@ -70,6 +75,7 @@ fn main() -> ExitCode {
         update: args.overwrite == Overwrite::Newer,
         changed: args.overwrite == Overwrite::Changed,
         dry_run: args.dry_run,
+        cache_large_files: args.cache_large_files,
         threads: args.threads.map_or(0, usize::from),
         sources,
         dest,

@@ -158,6 +158,8 @@ struct FileHop {
     recursive: bool,
     overwrite: Overwrite,
     dry_run: bool,
+    /// Windows: files of `copy::UNBUFFERED_MIN` or more skip the OS file cache.
+    bypass_cache: bool,
     /// Files copied at once; 0 = automatic.
     threads: usize,
     job: Option<Job>,
@@ -180,6 +182,7 @@ impl Default for FileHop {
             recursive: true,
             overwrite: Overwrite::Skip,
             dry_run: false,
+            bypass_cache: true,
             threads: 0,
             job: None,
             log: VecDeque::new(),
@@ -241,6 +244,7 @@ impl FileHop {
             update: self.overwrite == Overwrite::IfNewer,
             changed: self.overwrite == Overwrite::IfChanged,
             dry_run: self.dry_run,
+            cache_large_files: !self.bypass_cache,
             threads: self.threads,
             sources: self.sources.iter().map(|(p, _)| p.clone()).collect(),
             dest: PathBuf::from(self.dest.trim()),
@@ -571,6 +575,20 @@ impl FileHop {
                     copy::AUTO_THREADS
                 ));
         });
+        if cfg!(windows) {
+            ui.checkbox(
+                &mut self.bypass_cache,
+                format!(
+                    "Bypass the file cache for files of {} or more (local disks)",
+                    human_bytes(copy::UNBUFFERED_MIN)
+                ),
+            )
+            .on_hover_text(
+                "Keeps one huge copy from pushing everything else out of memory, \
+                 at some cost in speed. Copies to or from network shares always \
+                 use the cache: there, bypassing it made copies several times slower.",
+            );
+        }
     }
 }
 

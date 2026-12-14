@@ -1,4 +1,5 @@
-//! Storage-device detection used to pick how many copies run at once.
+//! Storage-device detection used to pick how many copies run at once and
+//! whether large files may bypass the OS file cache.
 
 use std::path::Path;
 
@@ -11,6 +12,23 @@ pub fn is_rotational(path: &Path) -> Option<bool> {
     imp::is_rotational(existing)
 }
 
+/// Whether `path` is on a network share (UNC path or mapped drive). Only
+/// Windows is checked; elsewhere this is always `false`.
+#[cfg(windows)]
+pub fn is_network(path: &Path) -> bool {
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    path.ancestors()
+        .find(|p| p.exists())
+        .is_some_and(imp::is_network)
+}
+
+#[cfg(not(windows))]
+pub fn is_network(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt;
@@ -19,8 +37,8 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW,
-        GetVolumePathNameW, OPEN_EXISTING,
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
@@ -29,6 +47,20 @@ mod imp {
     };
 
     const BUF_LEN: usize = 1024;
+    /// GetDriveTypeW's value for network drives (WindowsProgramming, a feature
+    /// not otherwise needed).
+    const DRIVE_REMOTE: u32 = 4;
+
+    pub fn is_network(path: &Path) -> bool {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut mount = [0u16; BUF_LEN];
+        // SAFETY: `wide` is NUL-terminated; `mount` is sized as passed and
+        // NUL-terminated by a successful GetVolumePathNameW.
+        unsafe {
+            GetVolumePathNameW(wide.as_ptr(), mount.as_mut_ptr(), BUF_LEN as u32) != 0
+                && GetDriveTypeW(mount.as_ptr()) == DRIVE_REMOTE
+        }
+    }
 
     pub fn is_rotational(path: &Path) -> Option<bool> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();

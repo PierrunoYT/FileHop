@@ -39,8 +39,10 @@ FileHop is one of the open-source desktop apps from [Pierruno](https://pierruno.
 - **Existing files.** Skip, overwrite, overwrite if newer, or overwrite if changed (size or
   modification time differ). Times within 2 seconds count as equal, so repeated syncs to FAT drives
   and network shares skip unchanged files.
-- **Large files.** On Windows, files of 1 GiB or more bypass the OS file cache, so one huge copy
-  doesn't push everything else out of memory. Paths longer than 260 characters work.
+- **Large files.** On Windows, files of 1 GiB or more on local disks bypass the OS file cache, so
+  one huge copy doesn't push everything else out of memory (switch it off for maximum speed).
+  Copies to or from network shares keep using the cache; bypassing it made them several times
+  slower. Paths longer than 260 characters work.
 - **Dry run.** See what would be copied, skipped or created without writing anything.
 - **Cancel at any time.** On Windows this also stops a large file midway and removes the partial copy.
   Closing the window during a copy asks first, then cancels cleanly.
@@ -62,7 +64,7 @@ FileHop is one of the open-source desktop apps from [Pierruno](https://pierruno.
 | Copy, progress, dry run, overwrite modes | ✓ | ✓ |
 | Spinning-disk detection | ✓ | ✓ |
 | Progress inside large files, cancel midway | ✓ | |
-| Bypass the file cache for files ≥ 1 GiB | ✓ | |
+| Bypass the file cache for files ≥ 1 GiB (local disks) | ✓ | |
 | Window and `.exe` icon | ✓ | window only |
 
 macOS should build as well but has not been tested.
@@ -87,6 +89,7 @@ filehop-cli [OPTIONS] <SOURCE>... <DEST>
   -t, --threads <N>        files copied at once (default: 1 on spinning disks, 16 otherwise)
   -o, --overwrite <MODE>   skip (default) | always | newer | changed
   -n, --dry-run            report what would happen without writing anything
+      --cache-large-files  copy files ≥ 1 GiB through the OS file cache too (Windows)
       --no-recursive       refuse folder sources
   -v, --verbose            print every copied file, created folder and skipped file
   -q, --quiet              hide the progress bar

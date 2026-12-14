@@ -29,6 +29,11 @@ pub struct Options {
     pub changed: bool,
     /// Report what would happen without writing anything.
     pub dry_run: bool,
+    /// Copy files of `UNBUFFERED_MIN` or more through the OS file cache too
+    /// (Windows). Off: on local disks they bypass it, so one huge copy doesn't
+    /// evict everything else cached, at some cost in speed. Copies involving a
+    /// network share always use the cache: unbuffered, they ran 3–5× slower.
+    pub cache_large_files: bool,
     /// Files copied at once. 0 picks automatically: 1 when a source or the
     /// destination is on a spinning disk (parallel copies thrash its head),
     /// `AUTO_THREADS` otherwise.
@@ -79,6 +84,8 @@ struct Ctx<'a> {
     opts: &'a Options,
     cancel: &'a AtomicBool,
     progress: &'a Progress,
+    /// Files of `UNBUFFERED_MIN` or more skip the OS file cache.
+    bypass_cache: bool,
 }
 
 /// Copies every source to the destination. Per-path failures are reported as
@@ -113,12 +120,12 @@ pub fn run(
         opts,
         cancel,
         progress,
+        bypass_cache: !opts.cache_large_files
+            && !opts.sources.iter().chain([&opts.dest]).any(|p| disk::is_network(p)),
     };
     let mut copier = Copier {
-        opts,
+        ctx,
         stats: Stats::default(),
-        cancel,
-        progress,
         on_event,
         pool: None,
         in_flight: 0,
@@ -374,10 +381,8 @@ struct Pool {
 }
 
 struct Copier<'a> {
-    opts: &'a Options,
+    ctx: Ctx<'a>,
     stats: Stats,
-    cancel: &'a AtomicBool,
-    progress: &'a Progress,
     on_event: &'a mut dyn FnMut(&Stats, Event),
     /// Present while copying in parallel; files go to its workers.
     pool: Option<Pool>,
@@ -409,7 +414,7 @@ struct DirFinish {
 
 impl Copier<'_> {
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.ctx.cancel.load(Ordering::Relaxed)
     }
 
     /// Follows the listing to its end, or until cancelled (dropping it then
@@ -421,7 +426,8 @@ impl Copier<'_> {
             }
             match item {
                 Listed::Top { src, meta } => {
-                    let walks = self.opts.recursive && meta.as_ref().is_ok_and(|m| m.is_dir());
+                    let walks =
+                        self.ctx.opts.recursive && meta.as_ref().is_ok_and(|m| m.is_dir());
                     let dir = self.copy_top(src, meta, dest_is_dir);
                     if walks {
                         self.dirs.push(dir);
@@ -438,7 +444,7 @@ impl Copier<'_> {
                     Some((src, dst)) => self.file(src, dst, meta),
                     None => {
                         // Not copied, but part of the totals.
-                        let progress = self.progress;
+                        let progress = self.ctx.progress;
                         progress.done_bytes.fetch_add(meta.len(), Ordering::Relaxed);
                         progress.done_files.fetch_add(1, Ordering::Relaxed);
                     }
@@ -486,11 +492,7 @@ impl Copier<'_> {
     /// Copies one file here, or hands it to a worker when copying in parallel.
     fn file(&mut self, src: PathBuf, dst: PathBuf, meta: Metadata) {
         let Some(pool) = &self.pool else {
-            let ctx = Ctx {
-                opts: self.opts,
-                cancel: self.cancel,
-                progress: self.progress,
-            };
+            let ctx = self.ctx;
             return copy_file(ctx, &src, &dst, &meta, &mut |r| self.apply(r));
         };
         // Cannot fail: workers keep receiving until `jobs` is dropped.
@@ -550,7 +552,7 @@ impl Copier<'_> {
         meta: io::Result<Metadata>,
         dest_is_dir: bool,
     ) -> Option<OpenDir> {
-        let opts = self.opts;
+        let opts = self.ctx.opts;
         let dst = if dest_is_dir {
             match entry_name(&src) {
                 Some(name) => opts.dest.join(name),
@@ -606,7 +608,7 @@ impl Copier<'_> {
                 return None;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if !self.opts.dry_run
+                if !self.ctx.opts.dry_run
                     && let Err(e) = fs::create_dir(&dst)
                 {
                     self.fail(&dst, e);
@@ -621,7 +623,7 @@ impl Copier<'_> {
                 return None;
             }
         };
-        let finish = (!self.opts.dry_run).then(|| DirFinish {
+        let finish = (!self.ctx.opts.dry_run).then(|| DirFinish {
             path: dst.clone(),
             mtime: meta.modified().ok(),
             perms: created.then(|| meta.permissions()),
@@ -639,10 +641,10 @@ impl Copier<'_> {
                 if dst_meta.is_dir() {
                     return self.fail(dst, "cannot overwrite directory with symlink");
                 }
-                if !self.opts.force {
+                if !self.ctx.opts.force {
                     return self.skip(dst, "already exists");
                 }
-                if !self.opts.dry_run
+                if !self.ctx.opts.dry_run
                     && let Err(e) = remove_link(dst)
                 {
                     return self.fail(dst, e);
@@ -652,7 +654,7 @@ impl Copier<'_> {
             Err(e) => return self.fail(dst, e),
         }
 
-        if !self.opts.dry_run
+        if !self.ctx.opts.dry_run
             && let Err(e) = make_symlink(&target, src, dst)
         {
             return self.fail(dst, e);
@@ -756,7 +758,7 @@ fn copy_file_counting(
             ctx.progress.done_bytes.fetch_add(n, Ordering::Relaxed);
             *counted += n;
         };
-        let unbuffered = meta.len() >= UNBUFFERED_MIN;
+        let unbuffered = ctx.bypass_cache && meta.len() >= UNBUFFERED_MIN;
         match os_copy(src, dst, unbuffered, ctx.cancel, on_bytes) {
             Ok(n) => n,
             Err(_) if ctx.cancel.load(Ordering::Relaxed) => {
@@ -786,10 +788,10 @@ fn copy_file_counting(
     }
 }
 
-/// Files at least this large are copied without the OS file cache (Windows),
-/// so one huge copy doesn't evict everything else cached. Smaller files gain
-/// from the cache, so they keep using it.
-const UNBUFFERED_MIN: u64 = 1 << 30;
+/// Files at least this large are copied without the OS file cache (Windows)
+/// when `Ctx::bypass_cache`. Smaller files gain from the cache, so they always
+/// use it.
+pub const UNBUFFERED_MIN: u64 = 1 << 30;
 
 /// The OS's own file copy, which carries over permissions. Reports copied
 /// bytes through `on_bytes` as they are written and returns the total.
