@@ -11,6 +11,7 @@ A small desktop app for copying files and folders, built with Rust and [egui](ht
 - Dry run to preview what would be copied
 - Live progress, cancel at any time, and a colour-coded log of copies, skips and errors
 - Uses the OS's native fast copy; preserves permissions and modification times
+- Copies many files in parallel (16 at a time by default), and one at a time when a spinning hard disk is involved; adjustable under "Parallel copies"
 
 ### Safety checks
 

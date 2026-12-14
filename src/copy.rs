@@ -4,6 +4,15 @@ use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+
+use crate::disk;
+
+/// Files copied at once when no spinning disk is involved. Small files are
+/// bound by per-file open/close/metadata/antivirus latency, not bandwidth.
+pub const AUTO_THREADS: usize = 16;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -15,6 +24,10 @@ pub struct Options {
     pub update: bool,
     /// Report what would happen without writing anything.
     pub dry_run: bool,
+    /// Files copied at once. 0 picks automatically: 1 when a source or the
+    /// destination is on a spinning disk (parallel copies thrash its head),
+    /// `AUTO_THREADS` otherwise.
+    pub threads: usize,
     pub sources: Vec<PathBuf>,
     pub dest: PathBuf,
 }
@@ -22,6 +35,8 @@ pub struct Options {
 /// Progress notification; delivered with the running totals.
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// Sent first: how many files are copied at once, and why.
+    Threads { count: usize, reason: &'static str },
     Copied { src: PathBuf, dst: PathBuf },
     CreatedDir(PathBuf),
     Skipped { path: PathBuf, reason: &'static str },
@@ -60,26 +75,103 @@ pub fn run(
         ));
     }
 
+    let (threads, reason) = match opts.threads {
+        0 => auto_threads(opts),
+        n => (n, "set manually"),
+    };
     let mut copier = Copier {
         opts,
         stats: Stats::default(),
         cancel,
         on_event,
+        pool: None,
+        dir_perms: Vec::new(),
     };
-    for src in &opts.sources {
-        if copier.cancelled() {
-            break;
-        }
-        if dest_is_dir {
-            match entry_name(src) {
-                Some(name) => copier.copy_top(src, &opts.dest.join(name)),
-                None => copier.fail(src, "cannot determine file name"),
+    copier.emit(Event::Threads {
+        count: threads,
+        reason,
+    });
+
+    if threads == 1 {
+        copier.copy_sources(dest_is_dir);
+    } else {
+        // The walk (directory creation, symlinks) stays on this thread so parents
+        // exist before their files; workers only copy files.
+        let (jobs, job_rx) = mpsc::sync_channel::<FileJob>(threads * 2);
+        let job_rx = Mutex::new(job_rx);
+        let (report_tx, reports) = mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..threads {
+                let job_rx = &job_rx;
+                let report_tx = report_tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        // Separate statement: the lock is released before copying.
+                        let job = job_rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                        let Ok(job) = job else { break };
+                        if cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        copy_file(opts, &job.src, &job.dst, &job.meta, &mut |r| {
+                            let _ = report_tx.send(r);
+                        });
+                    }
+                });
             }
-        } else {
-            copier.copy_top(src, &opts.dest);
+            drop(report_tx);
+
+            copier.pool = Some(Pool { jobs, reports });
+            copier.copy_sources(dest_is_dir);
+            let Pool { jobs, reports } = copier.pool.take().expect("pool set above");
+            drop(jobs);
+            // Ends once every worker has finished and dropped its sender.
+            for report in reports {
+                copier.apply(report);
+            }
+        });
+    }
+    copier.finish_dirs();
+    Ok(copier.stats)
+}
+
+fn auto_threads(opts: &Options) -> (usize, &'static str) {
+    let spinning = opts
+        .sources
+        .iter()
+        .chain([&opts.dest])
+        .any(|p| disk::is_rotational(p) == Some(true));
+    if spinning {
+        (1, "spinning disk detected")
+    } else {
+        (AUTO_THREADS, "no spinning disk detected")
+    }
+}
+
+struct FileJob {
+    src: PathBuf,
+    dst: PathBuf,
+    meta: Metadata,
+}
+
+/// Result of one file copy, produced on any thread and applied by the walker.
+enum Report {
+    Copied { src: PathBuf, dst: PathBuf, bytes: u64 },
+    Skipped { path: PathBuf, reason: &'static str },
+    Failed { path: PathBuf, message: String },
+}
+
+impl Report {
+    fn failed(path: &Path, err: impl Display) -> Self {
+        Report::Failed {
+            path: path.to_path_buf(),
+            message: err.to_string(),
         }
     }
-    Ok(copier.stats)
+}
+
+struct Pool {
+    jobs: SyncSender<FileJob>,
+    reports: Receiver<Report>,
 }
 
 struct Copier<'a> {
@@ -87,11 +179,74 @@ struct Copier<'a> {
     stats: Stats,
     cancel: &'a AtomicBool,
     on_event: &'a mut dyn FnMut(&Stats, Event),
+    /// Present while copying in parallel; files go to its workers.
+    pool: Option<Pool>,
+    /// Created directories whose permissions are applied once all files are in.
+    dir_perms: Vec<(PathBuf, fs::Permissions)>,
 }
 
 impl Copier<'_> {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn copy_sources(&mut self, dest_is_dir: bool) {
+        let opts = self.opts;
+        for src in &opts.sources {
+            if self.cancelled() {
+                break;
+            }
+            if dest_is_dir {
+                match entry_name(src) {
+                    Some(name) => self.copy_top(src, &opts.dest.join(name)),
+                    None => self.fail(src, "cannot determine file name"),
+                }
+            } else {
+                self.copy_top(src, &opts.dest);
+            }
+        }
+    }
+
+    /// Copies one file here, or hands it to a worker when copying in parallel.
+    fn file(&mut self, src: PathBuf, dst: PathBuf, meta: Metadata) {
+        let Some(pool) = &self.pool else {
+            let opts = self.opts;
+            return copy_file(opts, &src, &dst, &meta, &mut |r| self.apply(r));
+        };
+        // Cannot fail: workers keep receiving until `jobs` is dropped.
+        let _ = pool.jobs.send(FileJob { src, dst, meta });
+        while let Some(Ok(report)) = self.pool.as_ref().map(|p| p.reports.try_recv()) {
+            self.apply(report);
+        }
+    }
+
+    fn apply(&mut self, report: Report) {
+        let event = match report {
+            Report::Copied { src, dst, bytes } => {
+                self.stats.files += 1;
+                self.stats.bytes += bytes;
+                Event::Copied { src, dst }
+            }
+            Report::Skipped { path, reason } => {
+                self.stats.skipped += 1;
+                Event::Skipped { path, reason }
+            }
+            Report::Failed { path, message } => {
+                self.stats.errors += 1;
+                Event::Error { path, message }
+            }
+        };
+        self.emit(event);
+    }
+
+    /// Deepest first (they were recorded after their children), and only after
+    /// every file is written, so a read-only folder doesn't block its contents.
+    fn finish_dirs(&mut self) {
+        for (dir, perms) in std::mem::take(&mut self.dir_perms) {
+            if let Err(e) = fs::set_permissions(&dir, perms) {
+                self.fail(&dir, format!("cannot preserve permissions: {e}"));
+            }
+        }
     }
 
     /// Selected sources: symlinks are followed.
@@ -101,7 +256,7 @@ impl Copier<'_> {
             Err(e) => return self.fail(src, e),
         };
         if !meta.is_dir() {
-            return self.copy_file(src, dst, &meta);
+            return self.file(src.to_path_buf(), dst.to_path_buf(), meta);
         }
         if !self.opts.recursive {
             return self.fail(src, "is a folder (enable \"Include folder contents\")");
@@ -164,65 +319,12 @@ impl Copier<'_> {
             } else if ft.is_dir() {
                 self.copy_dir(&child_src, &child_dst, &child_meta);
             } else {
-                self.copy_file(&child_src, &child_dst, &child_meta);
+                self.file(child_src, child_dst, child_meta);
             }
         }
 
-        // Applied after the children so a read-only source dir doesn't block them.
-        if created
-            && !self.opts.dry_run
-            && let Err(e) = fs::set_permissions(dst, meta.permissions())
-        {
-            self.fail(dst, format!("cannot preserve permissions: {e}"));
-        }
-    }
-
-    fn copy_file(&mut self, src: &Path, dst: &Path, meta: &Metadata) {
-        match fs::symlink_metadata(dst) {
-            Ok(dst_meta) => {
-                if dst_meta.is_dir() {
-                    return self.fail(dst, "cannot overwrite directory with non-directory");
-                }
-                if same_file(src, dst) {
-                    return self.fail(src, format!("'{}' is the same file", dst.display()));
-                }
-                if self.opts.update {
-                    if !is_newer(meta, &dst_meta) {
-                        return self.skip(dst, "destination is not older");
-                    }
-                } else if !self.opts.force {
-                    return self.skip(dst, "already exists");
-                }
-                if !self.opts.dry_run
-                    && let Err(e) = prepare_overwrite(dst, &dst_meta)
-                {
-                    return self.fail(dst, e);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return self.fail(dst, e),
-        }
-
-        if self.opts.dry_run {
-            self.stats.files += 1;
-            self.stats.bytes += meta.len();
-            return self.emit_copied(src, dst);
-        }
-        // fs::copy uses the OS fast path (CopyFileExW, copy_file_range, clonefile)
-        // and carries over permissions.
-        let copied = match fs::copy(src, dst) {
-            Ok(n) => n,
-            Err(e) => return self.fail(src, e),
-        };
-        self.stats.files += 1;
-        self.stats.bytes += copied;
-        self.emit_copied(src, dst);
-        // CopyFileExW already preserves the modification time on Windows.
-        #[cfg(not(windows))]
-        if let Ok(mtime) = meta.modified()
-            && let Err(e) = set_mtime(dst, mtime)
-        {
-            self.fail(dst, format!("cannot preserve modification time: {e}"));
+        if created && !self.opts.dry_run {
+            self.dir_perms.push((dst.to_path_buf(), meta.permissions()));
         }
     }
 
@@ -270,19 +372,85 @@ impl Copier<'_> {
     }
 
     fn skip(&mut self, path: &Path, reason: &'static str) {
-        self.stats.skipped += 1;
-        self.emit(Event::Skipped {
+        self.apply(Report::Skipped {
             path: path.to_path_buf(),
             reason,
         });
     }
 
     fn fail(&mut self, path: &Path, err: impl Display) {
-        self.stats.errors += 1;
-        self.emit(Event::Error {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        });
+        self.apply(Report::failed(path, err));
+    }
+}
+
+/// Copies one regular file; safe to run on any thread.
+fn copy_file(
+    opts: &Options,
+    src: &Path,
+    dst: &Path,
+    meta: &Metadata,
+    report: &mut dyn FnMut(Report),
+) {
+    match fs::symlink_metadata(dst) {
+        Ok(dst_meta) => {
+            if dst_meta.is_dir() {
+                return report(Report::failed(
+                    dst,
+                    "cannot overwrite directory with non-directory",
+                ));
+            }
+            if same_file(src, dst) {
+                return report(Report::failed(
+                    src,
+                    format!("'{}' is the same file", dst.display()),
+                ));
+            }
+            let skip = if opts.update {
+                (!is_newer(meta, &dst_meta)).then_some("destination is not older")
+            } else {
+                (!opts.force).then_some("already exists")
+            };
+            if let Some(reason) = skip {
+                return report(Report::Skipped {
+                    path: dst.to_path_buf(),
+                    reason,
+                });
+            }
+            if !opts.dry_run
+                && let Err(e) = prepare_overwrite(dst, &dst_meta)
+            {
+                return report(Report::failed(dst, e));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return report(Report::failed(dst, e)),
+    }
+
+    let bytes = if opts.dry_run {
+        meta.len()
+    } else {
+        // fs::copy uses the OS fast path (CopyFileExW, copy_file_range, clonefile)
+        // and carries over permissions.
+        match fs::copy(src, dst) {
+            Ok(n) => n,
+            Err(e) => return report(Report::failed(src, e)),
+        }
+    };
+    report(Report::Copied {
+        src: src.to_path_buf(),
+        dst: dst.to_path_buf(),
+        bytes,
+    });
+    // CopyFileExW already preserves the modification time on Windows.
+    #[cfg(not(windows))]
+    if !opts.dry_run
+        && let Ok(mtime) = meta.modified()
+        && let Err(e) = set_mtime(dst, mtime)
+    {
+        report(Report::failed(
+            dst,
+            format!("cannot preserve modification time: {e}"),
+        ));
     }
 }
 
@@ -596,6 +764,54 @@ mod tests {
 
         assert_eq!(stats.errors, 1);
         assert!(!t.path("out").exists());
+    }
+
+    #[test]
+    fn parallel_copy_matches_sequential() {
+        let t = TempDir::new();
+        for i in 0..200 {
+            t.write(&format!("src/d{}/f{i}.txt", i % 7), &i.to_string());
+        }
+        for threads in [1, 8] {
+            let dest = t.path(&format!("out{threads}"));
+            let mut o = opts(&[&t.path("src")], &dest);
+            o.recursive = true;
+            o.threads = threads;
+            let stats = run(&o).unwrap();
+
+            assert_eq!((stats.files, stats.dirs, stats.errors), (200, 8, 0));
+            for i in 0..200 {
+                let f = dest.join(format!("d{}/f{i}.txt", i % 7));
+                assert_eq!(fs::read_to_string(f).unwrap(), i.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_copy_into_read_only_folder() {
+        let t = TempDir::new();
+        for i in 0..50 {
+            t.write(&format!("src/ro/f{i}.txt"), "x");
+        }
+        let ro = t.path("src/ro");
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+
+        let mut o = opts(&[&t.path("src")], &t.path("out"));
+        o.recursive = true;
+        o.threads = 8;
+        let stats = run(&o).unwrap();
+
+        // Restore so TempDir cleanup can delete them.
+        for dir in [&ro, &t.path("out/ro")] {
+            let mut perms = fs::metadata(dir).unwrap().permissions();
+            assert!(perms.readonly());
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(dir, perms).unwrap();
+        }
+        assert_eq!((stats.files, stats.errors), (50, 0));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod copy;
+mod disk;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -64,6 +65,8 @@ struct FileHop {
     recursive: bool,
     overwrite: Overwrite,
     dry_run: bool,
+    /// Files copied at once; 0 = automatic.
+    threads: usize,
     job: Option<Job>,
     log: VecDeque<(LogKind, String)>,
     status: String,
@@ -77,6 +80,7 @@ impl Default for FileHop {
             recursive: true,
             overwrite: Overwrite::Skip,
             dry_run: false,
+            threads: 0,
             job: None,
             log: VecDeque::new(),
             status: "Add sources and pick a destination.".into(),
@@ -106,6 +110,7 @@ impl FileHop {
             force: self.overwrite == Overwrite::Always,
             update: self.overwrite == Overwrite::IfNewer,
             dry_run: self.dry_run,
+            threads: self.threads,
             sources: self.sources.clone(),
             dest: PathBuf::from(self.dest.trim()),
         };
@@ -178,6 +183,13 @@ impl FileHop {
 
 fn describe(event: Event) -> (LogKind, String) {
     match event {
+        Event::Threads { count: 1, reason } => {
+            (LogKind::Info, format!("Copying one file at a time ({reason})."))
+        }
+        Event::Threads { count, reason } => (
+            LogKind::Info,
+            format!("Copying {count} files at a time ({reason})."),
+        ),
         Event::Copied { src, dst } => (
             LogKind::Info,
             format!("{} → {}", src.display(), dst.display()),
@@ -344,6 +356,27 @@ impl FileHop {
             ui.radio_value(&mut self.overwrite, Overwrite::Skip, "Skip");
             ui.radio_value(&mut self.overwrite, Overwrite::Always, "Overwrite");
             ui.radio_value(&mut self.overwrite, Overwrite::IfNewer, "Overwrite if newer");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Parallel copies:");
+            let label = |n: usize| match n {
+                0 => "Auto".to_string(),
+                1 => "1 (sequential)".to_string(),
+                n => n.to_string(),
+            };
+            egui::ComboBox::from_id_salt("threads")
+                .selected_text(label(self.threads))
+                .show_ui(ui, |ui| {
+                    for n in [0, 1, 4, 8, 16, 32] {
+                        ui.selectable_value(&mut self.threads, n, label(n));
+                    }
+                })
+                .response
+                .on_hover_text(format!(
+                    "Auto copies {} files at once on SSDs and network shares, \
+                     and one at a time when a spinning hard disk is involved.",
+                    copy::AUTO_THREADS
+                ));
         });
     }
 }

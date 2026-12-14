@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Parallel file copies: "Parallel copies" setting (Auto, 1, 4, 8, 16, 32). Auto copies 16 files at a time, or one at a time when a source or the destination is on a spinning hard disk (detected on Windows and Linux)
+
 ## [0.1.0]
 
 ### Added
