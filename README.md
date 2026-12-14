@@ -1,39 +1,83 @@
-# FileHop
+<p align="center"><img src="assets/icon.png" alt="FileHop logo: a document hopping along a blue arc between two folders" width="160"></p>
 
-A small desktop app for copying files and folders, built with Rust and [egui](https://github.com/emilk/egui).
+<h1 align="center">FileHop</h1>
+
+<p align="center"><strong>Copy files and folders fast, with a clear view of what happens.</strong></p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-0078D4" alt="Platforms: Windows | Linux">
+  <img src="https://img.shields.io/badge/made%20with-Rust-dea584?logo=rust" alt="Made with Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-4c1" alt="License: GPL-3.0"></a>
+</p>
+
+<p align="center">
+  <a href="#build-and-run">Get started</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#command-line">Command line</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+FileHop is a free, open-source file copier written in Rust with
+[eframe/egui](https://github.com/emilk/egui). Drop files and folders on the window, pick a
+destination and copy: FileHop lets the operating system do the copying, runs many copies at once
+on SSDs, and shows bytes, speed and time left while it works. The same engine is available from a
+terminal as `filehop-cli`.
+
+FileHop is one of the open-source desktop apps from [Pierruno](https://pierruno.dev/).
 
 ## Features
 
-- Add sources with file/folder pickers or by dragging them onto the window
-- Copy into an existing folder, or to a new file/folder path
-- Recursive folder copies; symlinks inside folders are recreated as symlinks
-- Existing files: skip, overwrite, overwrite only if the source is newer, or overwrite only if size or modification time differ (fast repeated syncs; times within 2 seconds count as equal, for FAT drives and network shares)
-- Dry run to preview what would be copied
-- Live progress bar with bytes copied, files done, transfer speed and time left; on Windows it also moves while a large file is being copied
-- Cancel at any time (on Windows this also stops a large file midway and removes its partial copy), and a colour-coded log of copies, skips and errors
-- Uses the OS's native fast copy; preserves permissions and modification times
-- On Windows, files of 1 GiB or more bypass the OS file cache so they don't push other programs' cached data out of memory
-- Copies many files in parallel (16 at a time by default), and one at a time when a spinning hard disk is involved; adjustable under "Parallel copies"
+- **Simple sources and destination.** Add files and folders with the pickers or drag them onto the
+  window; copy into an existing folder or to a new file or folder path.
+- **The OS does the copying.** `CopyFileExW` on Windows (kernel-side copy, server-side offload on
+  SMB shares), `copy_file_range` or reflinks on Linux. Permissions and modification times are kept.
+- **Parallel copies.** 16 files at a time on SSDs and network shares, one at a time when a spinning
+  hard disk is involved, detected automatically. Choose 1–32 under **Parallel copies**.
+- **Progress with speed and time left.** Percentage, bytes and files done, speed over the last
+  5 seconds and an estimate of the time left. On Windows the bar also moves inside large files.
+- **Existing files.** Skip, overwrite, overwrite if newer, or overwrite if changed (size or
+  modification time differ). Times within 2 seconds count as equal, so repeated syncs to FAT drives
+  and network shares skip unchanged files.
+- **Large files.** On Windows, files of 1 GiB or more bypass the OS file cache, so one huge copy
+  doesn't push everything else out of memory. Paths longer than 260 characters work.
+- **Dry run.** See what would be copied, skipped or created without writing anything.
+- **Cancel at any time.** On Windows this also stops a large file midway and removes the partial copy.
+- **Log.** Colour-coded copies, skips and errors, and a summary with the average speed.
+- **Recursive copies.** Symlinks inside folders are recreated as symlinks.
 
 ### Safety checks
 
-- Refuses to copy a folder into itself
-- Refuses to copy a file onto itself, even when overwriting
-- A symlink at the destination is replaced, never written through
+- Refuses to copy a folder into itself.
+- Refuses to copy a file onto itself, even when overwriting.
+- A symlink at the destination is replaced, never written through.
+- Sources that share a name (e.g. `a\photos` and `b\photos`) are copied one after the other, so
+  parallel copies never write the same file at once.
 
-## Building
+## Platforms
 
-Requires a recent stable Rust toolchain (edition 2024).
+| | Windows | Linux |
+| --- | :---: | :---: |
+| Copy, progress, dry run, overwrite modes | ✓ | ✓ |
+| Spinning-disk detection | ✓ | ✓ |
+| Progress inside large files, cancel midway | ✓ | |
+| Bypass the file cache for files ≥ 1 GiB | ✓ | |
+| Window and `.exe` icon | ✓ | window only |
+
+macOS should build as well but has not been tested.
+
+## Build and run
+
+You need a recent stable [Rust toolchain](https://rustup.rs/) (edition 2024).
 
 ```sh
-cargo run --release
+cargo run --release                                # the window
+cargo run --release --bin filehop-cli -- --help    # the command line
 ```
 
-The release binary is written to `target/release/filehop` (`filehop.exe` on Windows) and starts without a console window on Windows.
+Binaries: `target/release/filehop` (`filehop.exe` on Windows; no console window in release builds)
+and `target/release/filehop-cli`.
 
 ## Command line
-
-`filehop-cli` (`target/release/filehop-cli`) runs the same copy engine from a terminal, with a progress bar showing bytes, speed and time left:
 
 ```sh
 filehop-cli [OPTIONS] <SOURCE>... <DEST>
@@ -46,18 +90,34 @@ filehop-cli [OPTIONS] <SOURCE>... <DEST>
   -q, --quiet              hide the progress bar
 ```
 
-Errors go to stderr, the summary to stdout. Exit codes: 0 done, 1 some paths failed, 2 invalid request, 130 cancelled with Ctrl+C.
-
-Run the tests with:
-
 ```sh
-cargo test
+filehop-cli D:\Photos E:\Backup                      # copy D:\Photos into E:\Backup
+filehop-cli -o changed D:\Photos E:\Backup           # sync again: only changed files
+filehop-cli -n -v D:\Projects E:\Backup              # list what would happen
 ```
+
+The progress bar goes to stderr and is hidden when stderr isn't a terminal. Errors go to stderr,
+the summary to stdout. Exit codes: `0` done, `1` some paths failed, `2` invalid request, `130`
+cancelled with Ctrl+C.
 
 ## Notes
 
-- On Windows, recreating symlinks requires Developer Mode or administrator rights; otherwise each symlink is logged as an error and the rest of the copy continues.
+- On Windows, recreating symlinks requires Developer Mode or administrator rights; otherwise each
+  symlink is logged as an error and the rest of the copy continues.
+- Antivirus software can slow down copies of many small files, more for unsigned programs such as a
+  self-built FileHop than for signed ones.
+
+## Development
+
+```sh
+cargo clippy --all-targets
+cargo test
+```
+
+The window and `.exe` icons come from `assets/icon.png` (256 px, embedded as the window icon) and
+`assets/icon.ico`, which `build.rs` embeds into both Windows executables.
 
 ## License
 
-Licensed under the GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
+FileHop is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE).
+It comes with no warranty; see [LICENSE](LICENSE) for details.
